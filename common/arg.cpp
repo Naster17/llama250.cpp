@@ -1723,6 +1723,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-ckpt-device", "--cache-ckpt-vulkan"},
+        {"--no-cache-ckpt-device", "--no-cache-ckpt-vulkan"},
+        string_format("keep prompt checkpoints in device (Vulkan/RPC) buffers instead of host memory (default: %s; requires in-memory prompt cache)", params.cache_ckpt_device ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_ckpt_device = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_DEVICE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-cvram", "--cache-ckpt-vram"}, "N",
+        string_format("set the maximum total size of prompt checkpoints kept in device (Vulkan/RPC) buffers in MiB (default: %d, -1 - no limit, 0 - disable); the oldest checkpoints are moved back to host memory when the limit is exceeded", params.cache_ckpt_device_mib),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("cache-ckpt-vram must be non-negative or -1 (no limit)");
+            }
+            params.cache_ckpt_device_mib = value;
+            if (value == 0) {
+                params.cache_ckpt_device = false;
+            } else {
+                params.cache_ckpt_device = true;
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_VRAM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk"}, "PATH",
         "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {
