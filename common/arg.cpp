@@ -289,23 +289,23 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
-    GGML_TYPE_TURBO2_0,
-    GGML_TYPE_TURBO3_0,
-    GGML_TYPE_TURBO4_0,
-    GGML_TYPE_TURBO5_0,
-    GGML_TYPE_TURBO6_0,
-    GGML_TYPE_TQ3_1S,
-    GGML_TYPE_TQ4_1S,
-    GGML_TYPE_TQ3_4S,
 };
 
-static ggml_type kv_cache_type_from_str(const std::string & s) {
+ggml_type common_parse_kv_cache_type(const std::string & s) {
     for (const auto & type : kv_cache_types) {
         if (ggml_type_name(type) == s) {
             return type;
         }
     }
-    throw std::runtime_error("Unsupported cache type: " + s);
+    return GGML_TYPE_COUNT;
+}
+
+static ggml_type kv_cache_type_from_str(const std::string & s) {
+    const ggml_type type = common_parse_kv_cache_type(s);
+    if (type == GGML_TYPE_COUNT) {
+        throw std::runtime_error("Unsupported cache type: " + s);
+    }
+    return type;
 }
 
 static std::string get_all_kv_cache_types() {
@@ -1713,8 +1713,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-ckpt-device", "--cache-ckpt-vulkan"},
+        {"--no-cache-ckpt-device", "--no-cache-ckpt-vulkan"},
+        string_format("keep prompt checkpoints in device (Vulkan/RPC) buffers instead of host memory (default: %s; requires in-memory prompt cache)", params.cache_ckpt_device ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_ckpt_device = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_DEVICE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-cvram", "--cache-ckpt-vram"}, "N",
+        string_format("set the maximum total size of prompt checkpoints kept in device (Vulkan/RPC) buffers in MiB (default: %d, -1 - no limit, 0 - disable); the oldest checkpoints are moved back to host memory when the limit is exceeded", params.cache_ckpt_device_mib),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("cache-ckpt-vram must be non-negative or -1 (no limit)");
+            }
+            params.cache_ckpt_device_mib = value;
+            if (value == 0) {
+                params.cache_ckpt_device = false;
+            } else {
+                params.cache_ckpt_device = true;
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_VRAM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk"}, "PATH",
-        "directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there in the background when the server is idle, one writer per -t thread for different prompts in parallel, and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
+        "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {
             if (!fs_is_directory(value)) {
                 throw std::invalid_argument("not a directory: " + value);
@@ -1723,23 +1746,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"-cdlim", "--cache-disk-limit"}, "N",
-        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_limit_mib),
+        {"--cache-disk-max-size"}, "N",
+        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
         [](common_params & params, int value) {
             if (value == 0 || value < -1) {
-                throw std::invalid_argument("cache-disk-limit must be positive or -1 (no limit)");
+                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
             }
-            params.cache_disk_limit_mib = value;
+            params.cache_disk_max_size_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_LIMIT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"-cdcore", "--cache-disk-core"},
-        {"--no-cache-disk-core"},
-        "treat the first full prompt prefix saved to the disk cache as a pinned core/base prompt (never evicted by size limit or replaced by a longer prompt) (default: disabled, requires --cache-disk)",
-        [](common_params & params, bool value) {
-            params.cache_disk_core = value;
+        {"--cache-disk-min-tokens"}, "N",
+        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
+            }
+            params.cache_disk_min_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_CORE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -2289,6 +2314,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "BNF-like grammar to constrain generations (see samples in grammars/ dir)",
         [](common_params & params, const std::string & value) {
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, value};
+            params.sampling.json_schema.clear();
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2296,6 +2322,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "file to read grammar from",
         [](common_params & params, const std::string & value) {
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, read_file(value)};
+            params.sampling.json_schema.clear();
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2303,6 +2330,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "JSON schema to constrain generations (https://json-schema.org/), e.g. `{\"type\": \"object\"}` for any JSON object",
         [](common_params & params, const std::string & value) {
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, json_schema_to_grammar(json::parse(value))};
+            params.sampling.json_schema = value;
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -2320,6 +2348,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 std::back_inserter(schema)
             );
             params.sampling.grammar = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, json_schema_to_grammar(json::parse(schema))};
+            params.sampling.json_schema = schema;
         }
     ).set_sampling());
     add_opt(common_arg(
@@ -3531,6 +3560,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_AGENT"));
     add_opt(common_arg(
+        {"--ui-agent"},
+        "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server",
+        [](common_params &) {
+            LOG_WRN("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_UI_AGENT"));
+    add_opt(common_arg(
         {"--ui", "--webui"},
         {"--no-ui", "--no-webui"},
         string_format("whether to enable Llama Chat, the built-in chat app (default: %s)", params.ui ? "enabled" : "disabled"),
@@ -3759,6 +3795,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MEMORY_MARGIN"));
     add_opt(common_arg(
+        {"--service-sock"}, "PATH",
+        "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!string_ends_with(value, ".sock")) {
+                throw std::invalid_argument("--service-sock path must end with .sock");
+            }
+            // service.json keeps the path for clients started from any directory
+            params.service_sock = std::filesystem::absolute(value).string();
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
         string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
@@ -3891,6 +3938,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_assistant = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_ASSISTANT"));
+    add_opt(common_arg(
+        {"--chat-input-special"},
+        {"--no-chat-input-special"},
+        string_format("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: %s)\n"
+                      "note: this is not a security feature, do not rely on it to prevent prompt injection", params.chat_input_special ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.chat_input_special = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),

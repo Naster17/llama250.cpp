@@ -3,16 +3,11 @@
 #include "server-common.h"
 #include "server-task.h"
 
-#include <atomic>
-#include <condition_variable>
-#include <deque>
 #include <filesystem>
 #include <list>
 #include <memory>
-#include <mutex>
-#include <set>
+#include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -29,22 +24,24 @@ struct server_prompt_reuse {
 struct server_prompt {
     server_tokens tokens;
 
-    // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
-    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+    // the prompt cache shares checkpoints with the slots instead of copying them;
+    // a checkpoint may be moved from device buffers to host memory when the device checkpoint budget is exceeded
+    std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
 
     // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
-    // some tokens were processed with a lora config other than the one at startup
-    // TODO: such a prompt is not saved to disk, because the lora config is not a part of the prompt hash
-    bool lora_changed = false;
+    // tokens before the first user message (the system prompt), -1 if not known
+    // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
+    int32_t n_system = -1;
+    int32_t last_user_pos = -1;
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
-        lora.clear();
-        lora_changed = false;
+        n_system = -1;
+        last_user_pos = -1;
     }
 
     int n_tokens() const {
@@ -56,7 +53,8 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
-            lora_changed,
+            n_system,
+            last_user_pos,
         };
     }
 
@@ -92,8 +90,9 @@ struct server_prompt_cache_state {
     }
 };
 
-// prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.kvc
-// file: header | hash chain | tokens | state | draft state | checkpoints
+// prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
+// file: header | tokens | state | draft state | checkpoints
+// the directory can be shared by many servers, every operation holds a lock on it
 
 struct server_prompt_cache_disk_entry {
     std::string name;
@@ -101,81 +100,55 @@ struct server_prompt_cache_disk_entry {
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
 
-    // the fields below are not set for the files of another compat id, such files only count in the size limit
-    size_t n_tokens = 0;
-
-    server_tokens::prefix_hash hash = {}; // of the whole prompt
-    std::vector<server_tokens::prefix_hash> hashes;
-
-    bool pinned = false; // core/base prompt: never evicted by size limit or replaced by a longer prompt
+    // empty for unreadable files and other compat ids, these still count towards the size limit
+    server_tokens tokens;
 };
 
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
     // limit_size: in bytes, 0 = no limit
-    // n_threads: number of background writers, normally -t, so saves of different prompts run in parallel on the allowed CPU cores
-    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd, int32_t n_threads = 4);
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd);
 
-    // does not wait for the disk: a save in progress stops at the next chunk, the queued ones are dropped
-    ~server_prompt_cache_disk();
-
-    // pass entry.hashes to server_tokens::get_common_prefix_lower() to find a matching prompt without reading its file
-    // note: not thread-safe, use snapshot() while the background writers run
+    // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
-
-    // a copy of the entries for use while the background writers run
-    std::vector<server_prompt_cache_disk_entry> snapshot() const;
 
     size_t size() const;
 
+    server_prompt_cache_disk_stats get_stats() const;
+
+    // shorter prompts are not saved, and a file is not read to gain fewer tokens than this
+    int32_t min_tokens = 0;
+
+    // the lora config at startup, the disk only holds the states made with it
+    std::vector<common_adapter_lora_info> lora;
+
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
-    // pinned entries are never removed by size limit and never replaced by a longer prompt prefix
-    // note: synchronous, the caller does the disk write
-    bool save(const server_prompt_cache_state & state, bool pinned = false);
+    bool save(const server_prompt_cache_state & state);
 
-    // save in the background; a state that is already queued, written or on disk is skipped
-    void enqueue(std::shared_ptr<const server_prompt_cache_state> state, bool pinned = false);
+    // loads the saved prompt that shares the longest prefix with the tokens
+    // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
+    // n_tokens_max: longer saved prompts are skipped
+    // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
 
-    // wait until no background save is queued or running
-    void wait();
-
-    // whether this state is queued for a background save or is being written
-    bool busy(const server_prompt_cache_state & state) const;
-
-    // whether this prompt is already on disk or waiting in the queue
-    bool has(const server_tokens & tokens) const;
-
-    // a file that cannot be read is removed
-    bool load(const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & state);
-
-    // mark an entry as pinned (core/base prompt). Rewrites the header flag on disk.
-    void pin(const server_prompt_cache_disk_entry & entry);
-
-    bool pin_core = false; // pin the first saved prompt prefix as a core/base prompt
-
-    // warm the MRU disk entries into the OS page cache in the background, so the first load does not stall on disk I/O
-    void start_warmup();
+    // same match as load(), but only among the files that are already known: the directory is not accessed
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
 
-    struct job {
-        std::shared_ptr<const server_prompt_cache_state> state;
-        std::string name;
-        bool pinned = false;
-    };
+    // reads the directory again, the lock must be held
+    void refresh();
 
-    // cancelable: the background workers stop early when the server shuts down
-    bool save_impl(const server_prompt_cache_state & state, bool pinned, bool cancelable);
+    // the prompts are compared by their tokens in RAM, no file is read
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
 
-    void scan();
+    bool read(entry_list::iterator it, server_prompt_cache_state & state);
 
-    entry_list::iterator remove_unlocked(entry_list::iterator it);
-    void touch_unlocked(entry_list::iterator it);
-    void pin_unlocked(entry_list::iterator it);
-    size_t size_unlocked() const;
+    entry_list::iterator remove(entry_list::iterator it);
 
-    void worker_loop();
+    // marks the entry as the most recently used one
+    void touch(entry_list::iterator it);
 
     std::filesystem::path dir;
     std::string compat;
@@ -185,22 +158,14 @@ private:
     // oldest first
     entry_list entries;
 
-    mutable std::mutex mutex;
-    std::condition_variable cv_work;
-    std::condition_variable cv_done;
-    std::deque<job> queue;
-    std::set<std::string> queued;  // names waiting in the queue
-    std::set<std::string> writing; // names being written, protected by mutex
-    size_t writing_size = 0;       // bytes reserved by the writes in progress, so parallel writers respect limit_size
-    std::vector<std::thread> workers;
-    std::thread warmup_thread;
-    size_t n_workers;
-    size_t n_active = 0;           // writes in progress
-    std::atomic<bool> stopping{false};
+    std::string lock_path;
+    std::filesystem::file_time_type dir_mtime = std::filesystem::file_time_type::min();
+
+    server_prompt_cache_disk_stats stats;
 };
 
 // id of everything that makes a saved state unusable when it changes
-std::string server_prompt_cache_disk_compat(const common_params & params);
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
@@ -208,13 +173,10 @@ struct server_prompt_cache {
         this->limit_tokens = limit_tokens;
     }
 
-    std::list<std::shared_ptr<server_prompt_cache_state>> states;
+    std::list<server_prompt_cache_state> states;
 
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;
-
-    // the lora config the disk cache is valid for (startup config)
-    std::vector<common_adapter_lora_info> lora_init;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -231,32 +193,24 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<std::shared_ptr<server_prompt_cache_state>>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
 
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+    // true if load() can find a better starting point than `prompt`, in the RAM or on disk
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
 
     // restore the result of find_better into the slot `id_slot`
-    // n_ctx_slot: disk entries longer than this are skipped (-1 = no limit)
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot = -1);
-
-    // saves all the states to disk in the background, they stay in the RAM
-    void flush_to_disk();
-
-    // whether the prompt is already in the RAM cache or on disk, so it does not need another GPU readback
-    bool is_cached(const server_prompt & prompt) const;
-
-    // longest cached prefix for this prompt in RAM or on disk (lower bound for disk entries)
-    size_t get_cached_prefix(const server_prompt & prompt) const;
+    // n_ctx_slot: longer prompts are not loaded from the disk
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
     void update();
 
+    // saves all the states to disk, they stay in the RAM
+    void flush_to_disk();
+
 private:
-    void save_to_disk(const std::shared_ptr<server_prompt_cache_state> & state);
+    void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
-
-    // moves the best match from the disk to the RAM if it beats the slot and the states in RAM
-    void load_from_disk(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, size_t lcp_slot, int32_t n_ctx_slot);
 };
 
 // what the scheduler needs to know about a slot
@@ -268,6 +222,8 @@ struct server_slot_info {
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    int32_t n_ctx = 0;
 };
 
 struct server_slot_plan {

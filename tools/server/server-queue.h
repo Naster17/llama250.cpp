@@ -15,7 +15,7 @@
 struct server_queue {
 private:
     int id = 0;
-    bool running  = false;
+    bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
@@ -45,7 +45,6 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
-    std::function<void(void)>                 callback_idle;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -133,12 +132,6 @@ public:
         callback_update_slots = std::move(callback);
     }
 
-    // Register the function to be called when there are no pending tasks
-    // a slot may still be processing, the callback must check before it touches the contexts
-    void on_idle(std::function<void(void)> callback) {
-        callback_idle = std::move(callback);
-    }
-
     // Register callback for sleeping state change; multiple callbacks are allowed
     // for example: register order cb0, cb1, cb2
     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
@@ -189,6 +182,7 @@ public:
     void remove_waiting_task_ids(const std::unordered_set<int> & id_tasks);
 
     // This function blocks the thread until there is a response for one of the id_tasks
+    // after terminate(), return the pending results first, then an ERROR_TYPE_UNAVAILABLE error
     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
 
     // same as recv(), but have timeout in seconds
@@ -205,7 +199,7 @@ public:
     // (used by router mode)
     void broadcast(server_task_result_ptr && result);
 
-    // terminate the waiting loop
+    // wake up all readers, used when no more results will be sent
     void terminate();
 };
 

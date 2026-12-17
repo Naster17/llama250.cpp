@@ -88,9 +88,6 @@ struct llama_hparams {
     // layer il reads the KV cache of layer kv_source_impl[il] (own cache if equal to il)
     std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl;
 
-    // layer il stores K=V compact cache (Gemma4 global attention: V=rms_norm(Kraw), K=rope(w*V))
-    std::array<bool, LLAMA_MAX_LAYERS> k_eq_v_impl = {};
-
     // different head size for full_attention and SWA layers
     uint32_t n_embd_head_k_full; // dimension of keys (d_k). d_q is assumed to be the same, but there are n_head q heads, and only n_head_kv k-v heads
     uint32_t n_embd_head_v_full; // dimension of values (d_v) aka n_embd_head
@@ -149,6 +146,7 @@ struct llama_hparams {
     float f_norm_eps;
     float f_norm_rms_eps;
     float f_norm_group_eps;
+    float f_norm_rms_eps_latent = 0.0f; // RMS norm of the MLA q/kv latents (Raon-1 mini)
 
     // post norms use their own epsilon
     float f_post_norm_eps = 0.0f;
@@ -302,11 +300,15 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    // output vocabulary size (0 = use the tokenizer vocabulary size)
+    uint32_t n_vocab_out_impl = 0;
+
     uint32_t dflash_block_size       = 0;
     uint32_t dflash_conv_kernel_size = 0;
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
@@ -365,16 +367,6 @@ struct llama_hparams {
     // Indexer is "full" (1) or "shared" (0)
     // Shared indexers reuse top-k from previous full layer
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
-
-    uint32_t loop_start         = 0;
-    uint32_t loop_end           = 0;
-    uint32_t loop_count         = 0;
-    uint32_t mhc_start          = 0;
-    uint32_t mhc_end            = 0;
-    uint32_t mhc_streams        = 0;
-    uint32_t mhc_iterations     = 0;
-    float    mhc_pre_scale      = 1.0f;
-    bool     mhc_fixed_identity = false;
 
     // DeepSeek-V4
     uint32_t dsv4_o_group_count        = 0;
@@ -562,8 +554,6 @@ struct llama_hparams {
     uint32_t n_embd_head_v_mla() const;
 
     bool has_kv(uint32_t il) const;
-
-    bool is_k_eq_v(uint32_t il) const;
 
     uint32_t kv_source(uint32_t il) const;
 

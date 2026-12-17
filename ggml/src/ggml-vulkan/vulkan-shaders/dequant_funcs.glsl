@@ -15,10 +15,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(data_a[a_offset + ib    ], data_a[a_offset + ib + 1],
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    const vec2 a = data_a_packed64[(a_offset + ib)/2];
-    const vec2 b = data_a_packed64[(a_offset + ib)/2 + 1];
-    return vec4(a, b);
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    return data_a_v4[(a_offset + ib) / 4];
 }
 
 #endif
@@ -34,10 +32,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(data_a[a_offset + ib    ], data_a[a_offset + ib + 1],
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    const vec2 a = data_a_packed32[(a_offset + ib)/2];
-    const vec2 b = data_a_packed32[(a_offset + ib)/2 + 1];
-    return vec4(a, b);
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    return vec4(data_a_v4[(a_offset + ib) / 4]);
 }
 #endif
 
@@ -52,13 +48,8 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(bf16_to_fp32(data_a[a_offset + ib    ]), bf16_to_fp32(data_a[a_offset + ib + 1]),
                 bf16_to_fp32(data_a[a_offset + ib + 2]), bf16_to_fp32(data_a[a_offset + ib + 3]));
 }
-vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    const uint a = data_a_packed32[(a_offset + ib)/2];
-    const uint b = data_a_packed32[(a_offset + ib)/2 + 1];
-    return vec4(uintBitsToFloat((a & 0x0000ffff) << 16),
-                uintBitsToFloat( a & 0xffff0000),
-                uintBitsToFloat((b & 0x0000ffff) << 16),
-                uintBitsToFloat( b & 0xffff0000));
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    return bf16_to_fp32(uvec4(data_a_v4[(a_offset + ib) / 4]));
 }
 #endif
 
@@ -249,8 +240,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     bool sign0 = (sign & 1) != 0;
     bool sign1 = (sign & 2) != 0;
     return db * vec2(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0)
     );
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
@@ -271,10 +262,10 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     bool sign2 = (sign & 4) != 0;
     bool sign3 = (sign & 8) != 0;
     return db * vec4(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y),
-        sign2 ? -float(grid.z) : float(grid.z),
-        sign3 ? -float(grid.w) : float(grid.w)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0),
+        grid.z * (sign2 ? -1.0 : 1.0),
+        grid.w * (sign3 ? -1.0 : 1.0)
     );
 }
 #endif
@@ -292,8 +283,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     bool sign0 = (sign & 1) != 0;
     bool sign1 = (sign & 2) != 0;
     return db * vec2(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0)
     );
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
@@ -310,10 +301,10 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     bool sign2 = (sign & 4) != 0;
     bool sign3 = (sign & 8) != 0;
     return db * vec4(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y),
-        sign2 ? -float(grid.z) : float(grid.z),
-        sign3 ? -float(grid.w) : float(grid.w)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0),
+        grid.z * (sign2 ? -1.0 : 1.0),
+        grid.w * (sign3 ? -1.0 : 1.0)
     );
 }
 #endif
@@ -334,8 +325,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     bool sign0 = (sign & 1) != 0;
     bool sign1 = (sign & 2) != 0;
     return db * vec2(
-        sign0 ? -float(grid[iqs % 4]) : float(grid[iqs % 4]),
-        sign1 ? -float(grid[(iqs % 4) + 1]) : float(grid[(iqs % 4) + 1])
+        grid[iqs % 4] * (sign0 ? -1.0 : 1.0),
+        grid[(iqs % 4) + 1] * (sign1 ? -1.0 : 1.0)
     );
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
@@ -355,10 +346,10 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     bool sign2 = (sign & 4) != 0;
     bool sign3 = (sign & 8) != 0;
     return db * vec4(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y),
-        sign2 ? -float(grid.z) : float(grid.z),
-        sign3 ? -float(grid.w) : float(grid.w)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0),
+        grid.z * (sign2 ? -1.0 : 1.0),
+        grid.w * (sign3 ? -1.0 : 1.0)
     );
 }
 #endif
@@ -381,8 +372,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     bool sign0 = (sign & 1) != 0;
     bool sign1 = (sign & 2) != 0;
     return db * vec2(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0)
     );
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
@@ -403,10 +394,10 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     bool sign2 = (sign & 4) != 0;
     bool sign3 = (sign & 8) != 0;
     return db * vec4(
-        sign0 ? -float(grid.x) : float(grid.x),
-        sign1 ? -float(grid.y) : float(grid.y),
-        sign2 ? -float(grid.z) : float(grid.z),
-        sign3 ? -float(grid.w) : float(grid.w)
+        grid.x * (sign0 ? -1.0 : 1.0),
+        grid.y * (sign1 ? -1.0 : 1.0),
+        grid.z * (sign2 ? -1.0 : 1.0),
+        grid.w * (sign3 ? -1.0 : 1.0)
     );
 }
 #endif
@@ -422,8 +413,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const float db = 1 + 2 * ((scale >> (4 * ((iqs / 32) & 1))) & 0xf);
     const uint32_t grid = iq3s_grid[qs | ((qh << (8 - ((iqs / 4) % 8))) & 256)] >> (8 * (iqs % 4));
     return db * vec2(
-        sign0 ? -float(grid & 0xFF) : float(grid & 0xFF),
-        sign1 ? -float((grid >> 8) & 0xFF) : float((grid >> 8) & 0xFF)
+        int(grid & 0xFF) * (sign0 ? -1.0 : 1.0),
+        int((grid >> 8) & 0xFF) * (sign1 ? -1.0 : 1.0)
     );
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
@@ -440,10 +431,10 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const float db = 1 + 2 * ((scale >> (4 * (ib32 & 1))) & 0xf);
     const uint32_t grid = iq3s_grid[qs | ((qh << (8 - ib4 % 8)) & 256)] >> (8 * (iqs % 4));
     return db * vec4(
-        sign0 ? -float(grid & 0xFF) : float(grid & 0xFF),
-        sign1 ? -float((grid >> 8) & 0xFF) : float((grid >> 8) & 0xFF),
-        sign2 ? -float((grid >> 16) & 0xFF) : float((grid >> 16) & 0xFF),
-        sign3 ? -float((grid >> 24) & 0xFF) : float((grid >> 24) & 0xFF)
+        int(grid & 0xFF) * (sign0 ? -1.0 : 1.0),
+        int((grid >> 8) & 0xFF) * (sign1 ? -1.0 : 1.0),
+        int((grid >> 16) & 0xFF) * (sign2 ? -1.0 : 1.0),
+        int((grid >> 24) & 0xFF) * (sign3 ? -1.0 : 1.0)
     );
 }
 #endif
@@ -544,9 +535,34 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_F8_E4M3)
+FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+    return FLOAT_TYPE(e4m3_to_fp32(data_a[a_offset + ib + iqs]));
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib + iqs;
+    return vec2(e4m3_to_fp32(data_a[idx]), e4m3_to_fp32(data_a[idx + 1]));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib + iqs;
+    return e4m3_to_fp32(u8vec4(data_a[idx    ], data_a[idx + 1],
+                               data_a[idx + 2], data_a[idx + 3]));
+}
+vec4 dequantize4_aligned(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib + iqs;
+    return e4m3_to_fp32(data_a_packed32[idx / 4]);
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(0, 0);
+}
+#endif
+
+#if defined(DATA_A_F8_E4M3)
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0, 0.0);
 }
 #endif
 
@@ -635,284 +651,6 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 }
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
-}
-#endif
-
-#if defined(DATA_A_TURBO3_0)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[8] = float[8](
-        -0.190207, -0.118786, -0.066822, -0.021663,
-         0.021663,  0.066822,  0.118786,  0.190207
-    );
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint low2_0 = (uint(data_a[a_offset + ib].qs[j0 / 4]) >> ((j0 % 4) * 2)) & 0x3;
-    const uint low2_1 = (uint(data_a[a_offset + ib].qs[j1 / 4]) >> ((j1 % 4) * 2)) & 0x3;
-    const uint hi1_0 = (uint(data_a[a_offset + ib].signs[j0 / 8]) >> (j0 % 8)) & 0x1;
-    const uint hi1_1 = (uint(data_a[a_offset + ib].signs[j1 / 8]) >> (j1 % 8)) & 0x1;
-    const uint idx0 = low2_0 | (hi1_0 << 2);
-    const uint idx1 = low2_1 | (hi1_1 << 2);
-    return vec2(centroids[idx0], centroids[idx1]);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float centroids[8] = float[8](
-        -0.190207, -0.118786, -0.066822, -0.021663,
-         0.021663,  0.066822,  0.118786,  0.190207
-    );
-    const uint qs_byte  = uint(data_a[a_offset + ib].qs[iqs / 4]);
-    const uint sgn_byte = uint(data_a[a_offset + ib].signs[iqs / 8]);
-    const uint base = iqs & 0x7u;
-    const uint idx0 = ((qs_byte     ) & 0x3) | (((sgn_byte >> (base    )) & 0x1u) << 2);
-    const uint idx1 = ((qs_byte >> 2) & 0x3) | (((sgn_byte >> (base + 1)) & 0x1u) << 2);
-    const uint idx2 = ((qs_byte >> 4) & 0x3) | (((sgn_byte >> (base + 2)) & 0x1u) << 2);
-    const uint idx3 = ((qs_byte >> 6) & 0x3) | (((sgn_byte >> (base + 3)) & 0x1u) << 2);
-    return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(float(data_a[a_offset + ib].norm), 0);
-}
-#endif
-
-#if defined(DATA_A_TURBO2_0)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint idx0 = (uint(data_a[a_offset + ib].qs[j0 / 4]) >> ((j0 % 4) * 2)) & 0x3;
-    const uint idx1 = (uint(data_a[a_offset + ib].qs[j1 / 4]) >> ((j1 % 4) * 2)) & 0x3;
-    return vec2(centroids[idx0], centroids[idx1]);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
-    const uint qs_byte = uint(data_a[a_offset + ib].qs[iqs / 4]);
-    const uint idx0 = (qs_byte     ) & 0x3;
-    const uint idx1 = (qs_byte >> 2) & 0x3;
-    const uint idx2 = (qs_byte >> 4) & 0x3;
-    const uint idx3 = (qs_byte >> 6) & 0x3;
-    return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(float(data_a[a_offset + ib].norm), 0);
-}
-#endif
-
-#if defined(DATA_A_TURBO4_0)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[16] = float[16](
-        -0.241529, -0.182877, -0.143016, -0.111036,
-        -0.083292, -0.058050, -0.034299, -0.011349,
-         0.011349,  0.034299,  0.058050,  0.083292,
-         0.111036,  0.143016,  0.182877,  0.241529
-    );
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint idx0 = (uint(data_a[a_offset + ib].qs[j0 / 2]) >> ((j0 % 2) * 4)) & 0xF;
-    const uint idx1 = (uint(data_a[a_offset + ib].qs[j1 / 2]) >> ((j1 % 2) * 4)) & 0xF;
-    return vec2(centroids[idx0], centroids[idx1]);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float centroids[16] = float[16](
-        -0.241529, -0.182877, -0.143016, -0.111036,
-        -0.083292, -0.058050, -0.034299, -0.011349,
-         0.011349,  0.034299,  0.058050,  0.083292,
-         0.111036,  0.143016,  0.182877,  0.241529
-    );
-    const uint b0 = uint(data_a[a_offset + ib].qs[iqs / 2    ]);
-    const uint b1 = uint(data_a[a_offset + ib].qs[iqs / 2 + 1]);
-    const uint idx0 = (b0     ) & 0xF;
-    const uint idx1 = (b0 >> 4) & 0xF;
-    const uint idx2 = (b1     ) & 0xF;
-    const uint idx3 = (b1 >> 4) & 0xF;
-    return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(float(data_a[a_offset + ib].norm), 0);
-}
-#endif
-
-#if defined(DATA_A_TURBO5_0)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[32] = float[32](
-        -0.288236, -0.237892, -0.204892, -0.179348,
-        -0.158003, -0.139353, -0.122569, -0.107141,
-        -0.092730, -0.079097, -0.066064, -0.053491,
-        -0.041269, -0.029304, -0.017515, -0.005827,
-         0.005827,  0.017515,  0.029304,  0.041269,
-         0.053491,  0.066064,  0.079097,  0.092730,
-         0.107141,  0.122569,  0.139353,  0.158003,
-         0.179348,  0.204892,  0.237892,  0.288236
-    );
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint mag0 = (uint(data_a[a_offset + ib].qs[j0 / 2]) >> ((j0 % 2) * 4)) & 0xF;
-    const uint mag1 = (uint(data_a[a_offset + ib].qs[j1 / 2]) >> ((j1 % 2) * 4)) & 0xF;
-    const uint neg0 = (uint(data_a[a_offset + ib].qh[j0 / 8]) >> (j0 % 8)) & 0x1;
-    const uint neg1 = (uint(data_a[a_offset + ib].qh[j1 / 8]) >> (j1 % 8)) & 0x1;
-    const uint idx0 = neg0 != 0 ? (15u - mag0) : (16u + mag0);
-    const uint idx1 = neg1 != 0 ? (15u - mag1) : (16u + mag1);
-    return vec2(centroids[idx0], centroids[idx1]);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float centroids[32] = float[32](
-        -0.288236, -0.237892, -0.204892, -0.179348,
-        -0.158003, -0.139353, -0.122569, -0.107141,
-        -0.092730, -0.079097, -0.066064, -0.053491,
-        -0.041269, -0.029304, -0.017515, -0.005827,
-         0.005827,  0.017515,  0.029304,  0.041269,
-         0.053491,  0.066064,  0.079097,  0.092730,
-         0.107141,  0.122569,  0.139353,  0.158003,
-         0.179348,  0.204892,  0.237892,  0.288236
-    );
-    const uint b0 = uint(data_a[a_offset + ib].qs[iqs / 2    ]);
-    const uint b1 = uint(data_a[a_offset + ib].qs[iqs / 2 + 1]);
-    const uint s  = uint(data_a[a_offset + ib].qh[iqs / 8]);
-    const uint base = iqs & 0x7u;
-    const uint mag0 = (b0     ) & 0xF;
-    const uint mag1 = (b0 >> 4) & 0xF;
-    const uint mag2 = (b1     ) & 0xF;
-    const uint mag3 = (b1 >> 4) & 0xF;
-    const uint neg0 = (s >> (base    )) & 0x1u;
-    const uint neg1 = (s >> (base + 1u)) & 0x1u;
-    const uint neg2 = (s >> (base + 2u)) & 0x1u;
-    const uint neg3 = (s >> (base + 3u)) & 0x1u;
-    const uint idx0 = neg0 != 0 ? (15u - mag0) : (16u + mag0);
-    const uint idx1 = neg1 != 0 ? (15u - mag1) : (16u + mag1);
-    const uint idx2 = neg2 != 0 ? (15u - mag2) : (16u + mag2);
-    const uint idx3 = neg3 != 0 ? (15u - mag3) : (16u + mag3);
-    return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(float(data_a[a_offset + ib].norm), 0);
-}
-#endif
-
-#if defined(DATA_A_TURBO6_0)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[64] = float[64](
-        -0.330935, -0.286417, -0.257865, -0.236198,
-        -0.218435, -0.203203, -0.189753, -0.177626,
-        -0.166522, -0.156230, -0.146600, -0.137517,
-        -0.128895, -0.120663, -0.112765, -0.105157,
-        -0.097801, -0.090663, -0.083717, -0.076940,
-        -0.070310, -0.063809, -0.057422, -0.051133,
-        -0.044929, -0.038798, -0.032729, -0.026710,
-        -0.020733, -0.014787, -0.008863, -0.002953,
-         0.002953,  0.008863,  0.014787,  0.020733,
-         0.026710,  0.032729,  0.038798,  0.044929,
-         0.051133,  0.057422,  0.063809,  0.070310,
-         0.076940,  0.083717,  0.090663,  0.097801,
-         0.105157,  0.112765,  0.120663,  0.128895,
-         0.137517,  0.146600,  0.156230,  0.166522,
-         0.177626,  0.189753,  0.203203,  0.218435,
-         0.236198,  0.257865,  0.286417,  0.330935
-    );
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint lo0 = (uint(data_a[a_offset + ib].qs[j0 / 2]) >> ((j0 % 2) * 4)) & 0xF;
-    const uint lo1 = (uint(data_a[a_offset + ib].qs[j1 / 2]) >> ((j1 % 2) * 4)) & 0xF;
-    const uint hi0 = (uint(data_a[a_offset + ib].qh[j0 / 4]) >> ((j0 % 4) * 2)) & 0x3;
-    const uint hi1 = (uint(data_a[a_offset + ib].qh[j1 / 4]) >> ((j1 % 4) * 2)) & 0x3;
-    const uint idx0 = lo0 | (hi0 << 4);
-    const uint idx1 = lo1 | (hi1 << 4);
-    return vec2(centroids[idx0], centroids[idx1]);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float centroids[64] = float[64](
-        -0.330935, -0.286417, -0.257865, -0.236198,
-        -0.218435, -0.203203, -0.189753, -0.177626,
-        -0.166522, -0.156230, -0.146600, -0.137517,
-        -0.128895, -0.120663, -0.112765, -0.105157,
-        -0.097801, -0.090663, -0.083717, -0.076940,
-        -0.070310, -0.063809, -0.057422, -0.051133,
-        -0.044929, -0.038798, -0.032729, -0.026710,
-        -0.020733, -0.014787, -0.008863, -0.002953,
-         0.002953,  0.008863,  0.014787,  0.020733,
-         0.026710,  0.032729,  0.038798,  0.044929,
-         0.051133,  0.057422,  0.063809,  0.070310,
-         0.076940,  0.083717,  0.090663,  0.097801,
-         0.105157,  0.112765,  0.120663,  0.128895,
-         0.137517,  0.146600,  0.156230,  0.166522,
-         0.177626,  0.189753,  0.203203,  0.218435,
-         0.236198,  0.257865,  0.286417,  0.330935
-    );
-    const uint b0 = uint(data_a[a_offset + ib].qs[iqs / 2    ]);
-    const uint b1 = uint(data_a[a_offset + ib].qs[iqs / 2 + 1]);
-    const uint h  = uint(data_a[a_offset + ib].qh[iqs / 4]);
-    const uint base = (iqs % 4u) * 2u;
-    const uint lo0 = (b0     ) & 0xF;
-    const uint lo1 = (b0 >> 4) & 0xF;
-    const uint lo2 = (b1     ) & 0xF;
-    const uint lo3 = (b1 >> 4) & 0xF;
-    const uint hi0 = (h >> (base     )) & 0x3u;
-    const uint hi1 = (h >> (base + 2u)) & 0x3u;
-    const uint hi2 = (h >> (base + 4u)) & 0x3u;
-    const uint hi3 = (h >> (base + 6u)) & 0x3u;
-    return vec4(centroids[lo0 | (hi0 << 4)], centroids[lo1 | (hi1 << 4)], centroids[lo2 | (hi2 << 4)], centroids[lo3 | (hi3 << 4)]);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(float(data_a[a_offset + ib].norm), 0);
-}
-#endif
-
-#if defined(DATA_A_TQ3_1S)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[8] = float[8](
-        -1.996684, -1.291398, -0.740341, -0.247508,
-         0.230106,  0.725222,  1.277503,  1.988943
-    );
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint g0 = (j0 >> 3) * 3u;
-    const uint g1 = (j1 >> 3) * 3u;
-    const uint p0 = uint(data_a[a_offset + ib].qs[g0])
-                  | (uint(data_a[a_offset + ib].qs[g0 + 1u]) << 8)
-                  | (uint(data_a[a_offset + ib].qs[g0 + 2u]) << 16);
-    const uint p1 = uint(data_a[a_offset + ib].qs[g1])
-                  | (uint(data_a[a_offset + ib].qs[g1 + 1u]) << 8)
-                  | (uint(data_a[a_offset + ib].qs[g1 + 2u]) << 16);
-    const uint idx0 = (p0 >> ((j0 & 7u) * 3u)) & 7u;
-    const uint idx1 = (p1 >> ((j1 & 7u) * 3u)) & 7u;
-    const float d0 = float(data_a[a_offset + ib].d0);
-    const float d1 = float(data_a[a_offset + ib].d1);
-    const float s0 = (j0 < 16) ? d0 : d1;
-    const float s1 = (j1 < 16) ? d0 : d1;
-    return vec2(centroids[idx0] * s0, centroids[idx1] * s1);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    vec2 v0 = dequantize(ib, iqs, a_offset);
-    vec2 v1 = dequantize(ib, iqs + 2, a_offset);
-    return vec4(v0.x, v0.y, v1.x, v1.y);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(1, 0);
-}
-#endif
-
-#if defined(DATA_A_TQ4_1S)
-vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float centroids[16] = float[16](
-        -2.732590, -2.069017, -1.618046, -1.256231,
-        -0.942340, -0.656759, -0.388048, -0.128395,
-         0.128395,  0.388048,  0.656759,  0.942340,
-         1.256231,  1.618046,  2.069017,  2.732590
-    );
-    const uint j0 = iqs;
-    const uint j1 = iqs + 1;
-    const uint idx0 = (uint(data_a[a_offset + ib].qs[j0 / 2]) >> ((j0 & 1) * 4)) & 0xF;
-    const uint idx1 = (uint(data_a[a_offset + ib].qs[j1 / 2]) >> ((j1 & 1) * 4)) & 0xF;
-    const float d0 = float(data_a[a_offset + ib].d0);
-    const float d1 = float(data_a[a_offset + ib].d1);
-    const float s0 = (j0 < 16) ? d0 : d1;
-    const float s1 = (j1 < 16) ? d0 : d1;
-    return vec2(centroids[idx0] * s0, centroids[idx1] * s1);
-}
-vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    vec2 v0 = dequantize(ib, iqs, a_offset);
-    vec2 v1 = dequantize(ib, iqs + 2, a_offset);
-    return vec4(v0.x, v0.y, v1.x, v1.y);
-}
-vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(1, 0);
 }
 #endif
 

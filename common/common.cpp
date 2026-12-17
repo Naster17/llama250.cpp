@@ -15,6 +15,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1167,9 +1168,11 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
     { COMMON_DECISION_TYPE_LFM2_D1_OMNI,   "lfm2-d1-omni"  },
     { COMMON_DECISION_TYPE_GRANITE_SWITCH, "granite-switch"},
     { COMMON_DECISION_TYPE_H2O_LIGHTNING,  "h2o-lightning" },
+    { COMMON_DECISION_TYPE_NEMOTRON_DECISION, "nvidia-nemotron-decision" },
     { COMMON_DECISION_TYPE_MINICPM_OCR_JEV, "openbmb-minicpm-ocr-jev" },
     { COMMON_DECISION_TYPE_LFM3_D1,        "lfm3-d1"       },
     { COMMON_DECISION_TYPE_LFM3_D1_OMNI,   "lfm3-d1-omni"  },
+    { COMMON_DECISION_TYPE_CLEF_OMNI,      "cloudflare-clef-omni" },
     // for future models, ALWAYS add org name prefix to avoid name collisions, e.g. "orgname-modelname"
 };
 
@@ -1231,6 +1234,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+
+    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
     return info;
 }
@@ -1298,6 +1303,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     const auto decision_type = common_get_decision_type(model);
     // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
     if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
         decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
         decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
         const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
@@ -1315,7 +1321,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // 0 is n_batch
     if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
-        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_SET_SIZE);
+        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_MAX_OUTPUTS);
     }
 
     if (llama_model_classifier_free_guidance(model)) {
@@ -1538,7 +1544,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             tmp.push_back(decoder_start_token_id);
         }
         if (llama_model_has_decoder(model)) {
-            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
+            // Warm up a full physical ubatch, not just 1-2 tokens: prefill shapes
+            // compile the prefill pipelines and fault in the weights they touch.
+            // Use varied tokens instead of repeating one (often EOS): PLE/ngram
+            // lookups would otherwise warm a single row and reset every window.
+            size_t n_warm = (size_t) std::max(1, std::min(params.n_ubatch, params.n_batch));
+            n_warm = std::min(n_warm, (size_t) llama_n_ctx(lctx));
+            const llama_token first = bos != LLAMA_TOKEN_NULL ? bos : 0;
+            tmp.assign(1, first);
+            const int32_t n_vocab = std::max(1, llama_vocab_n_tokens(vocab));
+            while (tmp.size() < n_warm) {
+                const uint32_t i = (uint32_t) tmp.size();
+                llama_token t = (llama_token) ((i * 2654435761u + 12345u) % (uint32_t) n_vocab);
+                if (t == eos || t == first) {
+                    t = (llama_token) ((t + 1) % n_vocab);
+                }
+                tmp.push_back(t);
+            }
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
@@ -1922,6 +1944,9 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     std::string text;
     text.resize(std::max(text.capacity(), tokens.size()));
     int32_t n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Detokenization failed: output text too large, detokenization result exceeds int32_t limit");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
@@ -2336,11 +2361,11 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         if (t.state_row >= 0 && !llama_batch_ext_set_embd_state_row(res, idx, t.state_row)) {
             GGML_ABORT("%s: failed to set the state row of the entry at index %d\n", __func__, i);
         }
-        if (t.decision_order != 0) {
-            llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
+        if (t.span != 0 && !(llama_batch_ext_set_pool_span(res, idx, t.span) && llama_batch_ext_set_pool_span_type(res, t.span, (llama_pool_span_type) t.span_type))) {
+            GGML_ABORT("%s: failed to set the span of the entry at index %d\n", __func__, i);
         }
-        if (t.decision_group != 0 && !llama_batch_ext_set_decision_group(res, idx, t.decision_group)) {
-            GGML_ABORT("%s: failed to set the decision group of the entry at index %d\n", __func__, i);
+        if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
+            GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
         }
     }
 
@@ -2421,15 +2446,56 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+static std::shared_ptr<void> common_prompt_checkpoint_make_device_state(void * device) {
+    return std::shared_ptr<void>(device, [](void * ptr) {
+        llama_state_seq_device_free(ptr);
+    });
+}
+
+static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
+
+static void common_prompt_checkpoint_mark_device(uint64_t & device_order) {
+    if (device_order == 0) {
+        device_order = common_prompt_checkpoint_device_order.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    std::lock_guard<std::mutex> lock(*state_mutex);
+    const size_t size_tgt = data_tgt_dev ? data_tgt_dev_size : data_tgt.size();
+    const size_t size_dft = data_dft_dev ? data_dft_dev_size : data_dft.size();
+    return size_tgt + size_dft + data_spec.size();
+}
+
+size_t common_prompt_checkpoint::device_size() const {
+    std::lock_guard<std::mutex> lock(*state_mutex);
+    const size_t size_tgt = data_tgt_dev ? data_tgt_dev_size : 0;
+    const size_t size_dft = data_dft_dev ? data_dft_dev_size : 0;
+    return size_tgt + size_dft;
+}
+
+bool common_prompt_checkpoint::has_device() const {
+    std::lock_guard<std::mutex> lock(*state_mutex);
+    return (bool) data_tgt_dev || (bool) data_dft_dev;
+}
+
+uint64_t common_prompt_checkpoint::get_device_order() const {
+    std::lock_guard<std::mutex> lock(*state_mutex);
+    return device_order;
+}
+
+int64_t common_prompt_checkpoint::get_n_tokens() const {
+    std::lock_guard<std::mutex> lock(*state_mutex);
+    return n_tokens;
 }
 
 bool common_prompt_checkpoint::empty() const {
+    std::lock_guard<std::mutex> lock(*state_mutex);
     return data_tgt.empty();
 }
 
 void common_prompt_checkpoint::clear() {
+    std::lock_guard<std::mutex> lock(*state_mutex);
     n_tokens = 0;
 
     pos_min = 0;
@@ -2437,13 +2503,104 @@ void common_prompt_checkpoint::clear() {
 
     data_tgt.clear();
     data_dft.clear();
+    data_tgt_dev.reset();
+    data_dft_dev.reset();
+    data_tgt_dev_size = 0;
+    data_dft_dev_size = 0;
+    device_order = 0;
     data_spec.clear();
+}
+
+bool common_prompt_checkpoint::to_host() {
+    // capture payload handles and metadata without holding state_mutex during D2H
+    std::shared_ptr<void> dev_tgt;
+    std::shared_ptr<void> dev_dft;
+    common_state_data meta_tgt;
+    common_state_data meta_dft;
+    size_t size_tgt = 0;
+    size_t size_dft = 0;
+    {
+        std::lock_guard<std::mutex> lock(*state_mutex);
+        if (!data_tgt_dev && !data_dft_dev) {
+            return true;
+        }
+        dev_tgt = data_tgt_dev;
+        dev_dft = data_dft_dev;
+        meta_tgt = data_tgt;
+        meta_dft = data_dft;
+        size_tgt = data_tgt_dev_size;
+        size_dft = data_dft_dev_size;
+    }
+
+    auto spill = [](const std::shared_ptr<void> & dev, const common_state_data & meta, size_t dev_size, common_state_data & host) -> bool {
+        if (!dev) {
+            return true;
+        }
+        if (meta.empty() || dev_size == 0) {
+            return true;
+        }
+        try {
+            host.resize(dev_size);
+        } catch (const std::exception & err) {
+            COM_WRN("failed to allocate host checkpoint buffer (%.3f MiB): %s\n", dev_size / 1024.0 / 1024.0, err.what());
+            return false;
+        }
+        const size_t n = llama_state_seq_device_to_host(dev.get(), meta.data(), meta.size(), host.data(), host.size());
+        if (n != dev_size) {
+            COM_WRN("failed to copy device checkpoint buffer to host memory (%.3f MiB)\n", dev_size / 1024.0 / 1024.0);
+            host.clear();
+            return false;
+        }
+        return true;
+    };
+
+    common_state_data host_tgt;
+    common_state_data host_dft;
+    bool ok_tgt = true;
+    bool ok_dft = true;
+    if (dev_tgt || dev_dft) {
+        std::lock_guard<std::mutex> lock(*device_mutex);
+        if (dev_tgt) {
+            ok_tgt = spill(dev_tgt, meta_tgt, size_tgt, host_tgt);
+        }
+        if (dev_dft) {
+            ok_dft = spill(dev_dft, meta_dft, size_dft, host_dft);
+        }
+    }
+
+    bool ok = true;
+    {
+        std::lock_guard<std::mutex> lock(*state_mutex);
+        if (dev_tgt) {
+            if (data_tgt_dev == dev_tgt && data_tgt_dev_size == size_tgt && ok_tgt) {
+                data_tgt = std::move(host_tgt);
+                data_tgt_dev.reset();
+                data_tgt_dev_size = 0;
+            } else {
+                ok = false;
+            }
+        }
+        if (dev_dft) {
+            if (data_dft_dev == dev_dft && data_dft_dev_size == size_dft && ok_dft) {
+                data_dft = std::move(host_dft);
+                data_dft_dev.reset();
+                data_dft_dev_size = 0;
+            } else {
+                ok = false;
+            }
+        }
+        if (!data_tgt_dev && !data_dft_dev) {
+            device_order = 0;
+        }
+    }
+    return ok && !has_device();
 }
 
 void common_prompt_checkpoint::update_pos(
         int64_t n_tokens,
         llama_pos pos_min,
         llama_pos pos_max) {
+    std::lock_guard<std::mutex> lock(*state_mutex);
     this->n_tokens = n_tokens;
     this->pos_min  = pos_min;
     this->pos_max  = pos_max;
@@ -2455,6 +2612,50 @@ void common_prompt_checkpoint::update_tgt(
         llama_state_seq_flags flags) {
     if (ctx == nullptr) {
         return;
+    }
+
+    std::lock_guard<std::mutex> lock_state(*state_mutex);
+    std::lock_guard<std::mutex> lock_dev(*device_mutex);
+
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        if (llama_state_seq_device_supported(ctx, seq_id, flags)) {
+            const llama_state_seq_flags host_flags = flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+            const size_t full_size = llama_state_seq_get_size_ext(ctx, seq_id, host_flags);
+            const size_t meta_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+
+            void * dev = nullptr;
+            if (data_tgt_dev && data_tgt_dev.use_count() == 1) {
+                dev = data_tgt_dev.get();
+            }
+
+            data_tgt.resize(meta_size);
+
+            const size_t n = llama_state_seq_get_data_device(ctx, data_tgt.data(), meta_size, seq_id, flags, &dev);
+            if (n == meta_size && dev != nullptr) {
+                if (!data_tgt_dev || data_tgt_dev.get() != dev) {
+                    data_tgt_dev = common_prompt_checkpoint_make_device_state(dev);
+                }
+                data_tgt_dev_size = full_size;
+                common_prompt_checkpoint_mark_device(device_order);
+                return;
+            }
+
+            // device snapshot failed: release any partial state and fall back to host memory
+            if (dev != nullptr && (!data_tgt_dev || data_tgt_dev.get() != dev)) {
+                llama_state_seq_device_free(dev);
+            }
+            data_tgt_dev.reset();
+            data_tgt_dev_size = 0;
+            data_tgt.clear();
+        } else {
+            data_tgt_dev.reset();
+            data_tgt_dev_size = 0;
+        }
+
+        flags &= ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+    } else {
+        data_tgt_dev.reset();
+        data_tgt_dev_size = 0;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
@@ -2475,6 +2676,49 @@ void common_prompt_checkpoint::update_dft(
         return;
     }
 
+    std::lock_guard<std::mutex> lock_state(*state_mutex);
+    std::lock_guard<std::mutex> lock_dev(*device_mutex);
+
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        if (llama_state_seq_device_supported(ctx, seq_id, flags)) {
+            const llama_state_seq_flags host_flags = flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+            const size_t full_size = llama_state_seq_get_size_ext(ctx, seq_id, host_flags);
+            const size_t meta_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+
+            void * dev = nullptr;
+            if (data_dft_dev && data_dft_dev.use_count() == 1) {
+                dev = data_dft_dev.get();
+            }
+
+            data_dft.resize(meta_size);
+
+            const size_t n = llama_state_seq_get_data_device(ctx, data_dft.data(), meta_size, seq_id, flags, &dev);
+            if (n == meta_size && dev != nullptr) {
+                if (!data_dft_dev || data_dft_dev.get() != dev) {
+                    data_dft_dev = common_prompt_checkpoint_make_device_state(dev);
+                }
+                data_dft_dev_size = full_size;
+                common_prompt_checkpoint_mark_device(device_order);
+                return;
+            }
+
+            if (dev != nullptr && (!data_dft_dev || data_dft_dev.get() != dev)) {
+                llama_state_seq_device_free(dev);
+            }
+            data_dft_dev.reset();
+            data_dft_dev_size = 0;
+            data_dft.clear();
+        } else {
+            data_dft_dev.reset();
+            data_dft_dev_size = 0;
+        }
+
+        flags &= ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+    } else {
+        data_dft_dev.reset();
+        data_dft_dev_size = 0;
+    }
+
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     data_dft.resize(ckpt_size);
@@ -2493,12 +2737,24 @@ bool common_prompt_checkpoint::load_tgt(
         return true;
     }
 
-    if (data_tgt.empty()) {
-        return true;
+    std::shared_ptr<void> dev;
+    common_state_data meta;
+    {
+        std::lock_guard<std::mutex> lock(*state_mutex);
+        if (data_tgt.empty()) {
+            return true;
+        }
+        if (!data_tgt_dev) {
+            const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+            return n == data_tgt.size();
+        }
+        dev = data_tgt_dev;
+        meta = data_tgt;
     }
 
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
-    return n == data_tgt.size();
+    std::lock_guard<std::mutex> lock(*device_mutex);
+    const size_t n = llama_state_seq_set_data_device(ctx, meta.data(), meta.size(), seq_id, flags, dev.get());
+    return n == meta.size();
 }
 
 bool common_prompt_checkpoint::load_dft(
@@ -2509,19 +2765,43 @@ bool common_prompt_checkpoint::load_dft(
         return true;
     }
 
-    if (data_dft.empty()) {
-        return true;
+    std::shared_ptr<void> dev;
+    common_state_data meta;
+    {
+        std::lock_guard<std::mutex> lock(*state_mutex);
+        if (data_dft.empty()) {
+            return true;
+        }
+        if (!data_dft_dev) {
+            const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+            return n == data_dft.size();
+        }
+        dev = data_dft_dev;
+        meta = data_dft;
     }
 
-    const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags);
-    return n == data_dft.size();
+    std::lock_guard<std::mutex> lock(*device_mutex);
+    const size_t n = llama_state_seq_set_data_device(ctx, meta.data(), meta.size(), seq_id, flags, dev.get());
+    return n == meta.size();
 }
 
 void common_prompt_checkpoint::clear_tgt() {
+    std::lock_guard<std::mutex> lock(*state_mutex);
     data_tgt.clear();
+    data_tgt_dev.reset();
+    data_tgt_dev_size = 0;
+    if (!data_dft_dev) {
+        device_order = 0;
+    }
 }
 
 void common_prompt_checkpoint::clear_dft() {
+    std::lock_guard<std::mutex> lock(*state_mutex);
     data_dft.clear();
+    data_dft_dev.reset();
+    data_dft_dev_size = 0;
+    if (!data_tgt_dev) {
+        device_order = 0;
+    }
     data_spec.clear();
 }

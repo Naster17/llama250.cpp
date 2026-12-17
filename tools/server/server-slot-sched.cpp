@@ -1,13 +1,17 @@
 #include "server-slot-sched.h"
 
 #include "common.h"
+#include "file-lock.h"
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
 
 #include <algorithm>
-#include <climits>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <iterator>
+#include <regex>
 
 //
 // server_prompt
@@ -66,20 +70,18 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
 namespace fs = std::filesystem;
 
-static const char * FILE_EXT     = ".kvc";
+static const char * FILE_EXT     = ".cache";
 static const char * FILE_EXT_TMP = ".tmp";
 
-enum server_cache_disk_flag : uint64_t {
-    SERVER_CACHE_DISK_FLAG_PINNED = 1ULL << 0, // core/base prompt: never evicted by size limit or replaced by a longer prompt
-};
+// of any compat id, other files in the directory are left alone
+static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
+static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
 
 struct server_cache_disk_header {
-    uint32_t magic   = 0x3243564b; // "KVC2"
-    uint32_t version = 2;
+    uint32_t magic   = 0x48434143; // "CACH"
+    uint32_t version = 2; // to be increased when the file format changes
 
-    uint64_t flags         = 0;
     uint64_t n_tokens      = 0;
-    uint64_t n_hashes      = 0;
     uint64_t n_checkpoints = 0;
 
     // in bytes
@@ -87,27 +89,8 @@ struct server_cache_disk_header {
     uint64_t size_main        = 0;
     uint64_t size_drft        = 0;
     uint64_t size_checkpoints = 0; // headers included
-
-    server_tokens::prefix_hash hash = {};
 };
-static_assert(sizeof(server_cache_disk_header) == 104, "unexpected header size");
-
-struct server_cache_disk_header_v1 {
-    uint32_t magic   = 0x3243564b; // "KVC2"
-    uint32_t version = 1;
-
-    uint64_t n_tokens      = 0;
-    uint64_t n_hashes      = 0;
-    uint64_t n_checkpoints = 0;
-
-    uint64_t size_tokens      = 0;
-    uint64_t size_main        = 0;
-    uint64_t size_drft        = 0;
-    uint64_t size_checkpoints = 0;
-
-    server_tokens::prefix_hash hash = {};
-};
-static_assert(sizeof(server_cache_disk_header_v1) == 96, "unexpected header v1 size");
+static_assert(sizeof(server_cache_disk_header) == 56, "unexpected header size");
 
 struct server_cache_disk_checkpoint {
     int64_t n_tokens = 0;
@@ -121,7 +104,7 @@ struct server_cache_disk_checkpoint {
 };
 static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
 
-static std::string make_name(const std::string & compat, const server_tokens::prefix_hash & hash) {
+static std::string make_name(const std::string & compat, const server_tokens::prompt_hash & hash) {
     static const char hex[] = "0123456789abcdef";
 
     // half of the hash is enough for a file name
@@ -135,242 +118,75 @@ static std::string make_name(const std::string & compat, const server_tokens::pr
 
 static void read_bytes(std::ifstream & in, void * data, size_t size) {
     in.read((char *) data, size);
+    if (in.bad() || !in.is_open()) {
+        throw std::ios_base::failure("cannot read cache file");
+    }
     if (!in.good()) {
         throw std::runtime_error("unexpected end of file");
     }
+}
+
+static void consume_bytes(uint64_t & remaining, uint64_t size) {
+    if (size > remaining) {
+        throw std::runtime_error("invalid cache file size");
+    }
+    remaining -= size;
 }
 
 static void write_bytes(std::ofstream & out, const void * data, size_t size) {
     out.write((const char *) data, size);
 }
 
-static server_cache_disk_header header_from_v1(const server_cache_disk_header_v1 & v1) {
+// reads the header and the tokens, the stream is left at the start of the state
+static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, bool has_mtmd, server_prompt_cache_disk_entry & entry) {
     server_cache_disk_header header;
-    header.magic           = v1.magic;
-    header.version         = 2;
-    header.flags           = 0;
-    header.n_tokens        = v1.n_tokens;
-    header.n_hashes        = v1.n_hashes;
-    header.n_checkpoints   = v1.n_checkpoints;
-    header.size_tokens     = v1.size_tokens;
-    header.size_main       = v1.size_main;
-    header.size_drft       = v1.size_drft;
-    header.size_checkpoints = v1.size_checkpoints;
-    header.hash            = v1.hash;
-    return header;
-}
+    read_bytes(in, &header, sizeof(header));
 
-// reads the header and the hash chain, the stream is left at the start of the tokens
-static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, server_prompt_cache_disk_entry & entry) {
-    uint32_t magic   = 0;
-    uint32_t version = 0;
-    read_bytes(in, &magic, sizeof(magic));
-    read_bytes(in, &version, sizeof(version));
-
-    server_cache_disk_header header;
-    if (magic != server_cache_disk_header().magic) {
+    if (header.magic != server_cache_disk_header().magic || header.version != server_cache_disk_header().version) {
         throw std::runtime_error("unsupported file version");
     }
 
-    if (version == 1) {
-        server_cache_disk_header_v1 v1;
-        v1.magic   = magic;
-        v1.version = version;
-        read_bytes(in, reinterpret_cast<char *>(&v1) + sizeof(magic) + sizeof(version), sizeof(v1) - sizeof(magic) - sizeof(version));
-        header = header_from_v1(v1);
-    } else if (version == 2) {
-        header.magic   = magic;
-        header.version = version;
-        read_bytes(in, reinterpret_cast<char *>(&header) + sizeof(magic) + sizeof(version), sizeof(header) - sizeof(magic) - sizeof(version));
-    } else {
-        throw std::runtime_error("unsupported file version");
-    }
-
-    const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
-    const uint64_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
-
-    if (header.n_hashes != header.n_tokens / server_tokens::hash_block_size ||
-            header.size_tokens % sizeof(llama_token) != 0 ||
-            size_file != entry.size ||
-            make_name(compat, header.hash) != entry.name) {
+    uint64_t remaining = entry.size;
+    consume_bytes(remaining, sizeof(header));
+    consume_bytes(remaining, header.size_tokens);
+    consume_bytes(remaining, header.size_main);
+    consume_bytes(remaining, header.size_drft);
+    if (header.size_tokens % sizeof(llama_token) != 0 || header.size_checkpoints != remaining ||
+            header.n_checkpoints > remaining / sizeof(server_cache_disk_checkpoint)) {
         throw std::runtime_error("invalid header");
     }
 
-    entry.n_tokens = header.n_tokens;
-    entry.hash     = header.hash;
-    entry.pinned   = (header.flags & SERVER_CACHE_DISK_FLAG_PINNED) != 0;
-    entry.hashes.resize(header.n_hashes);
-    if (size_hashes > 0) {
-        read_bytes(in, entry.hashes.data(), size_hashes);
+    llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
+    read_bytes(in, tokens_data.data(), header.size_tokens);
+
+    entry.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
+
+    if (entry.tokens.size() != header.n_tokens || make_name(compat, entry.tokens.get_hash()) != entry.name) {
+        throw std::runtime_error("the tokens do not match the file name");
     }
 
     return header;
 }
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd, int32_t n_threads)
-        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), n_workers((size_t) std::max<int32_t>(1, n_threads)) {
-    scan();
-
-    SRV_TRC("disk prompt cache: %zu background writer(s)\n", n_workers);
-}
-
-server_prompt_cache_disk::~server_prompt_cache_disk() {
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        stopping = true;
-
-        // the queued prompts are a cache, drop them instead of delaying the server exit
-        queue.clear();
-        queued.clear();
-    }
-    cv_work.notify_all();
-    for (auto & worker : workers) {
-        worker.join();
-    }
-    if (warmup_thread.joinable()) {
-        warmup_thread.join();
-    }
-}
-
-void server_prompt_cache_disk::start_warmup() {
-    if (warmup_thread.joinable()) {
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd)
+        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
         return;
     }
+    refresh();
 
-    std::vector<std::string> names;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-            if (it->n_tokens > 0) {
-                names.push_back(it->name);
-            }
-        }
-    }
-
-    if (names.empty()) {
-        return;
-    }
-
-    warmup_thread = std::thread([this, names = std::move(names)]() {
-        std::vector<char> buf(4 * 1024 * 1024);
-        for (const auto & name : names) {
-            if (stopping.load(std::memory_order_relaxed)) {
-                return;
-            }
-
-            std::ifstream in(dir / name, std::ios::binary);
-            if (!in.good()) {
-                continue;
-            }
-
-            while (in.good() && !stopping.load(std::memory_order_relaxed)) {
-                in.read(buf.data(), buf.size());
-            }
-
-            SRV_TRC("warmed disk prompt cache entry '%s'\n", name.c_str());
-        }
+    const size_t n_usable = std::count_if(entries.begin(), entries.end(), [](const auto & entry) {
+        return !entry.tokens.empty();
     });
+
+    SRV_INF("disk prompt cache '%s': %zu prompts, %zu other files, %.3f MiB (limit: %.3f MiB)\n",
+            this->dir.string().c_str(), n_usable, entries.size() - n_usable, size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
 }
 
-void server_prompt_cache_disk::worker_loop() {
-    while (true) {
-        job cur;
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            cv_work.wait(lock, [this]() { return stopping.load() || !queue.empty(); });
-            if (stopping.load()) {
-                return;
-            }
-            cur = std::move(queue.front());
-            queue.pop_front();
-            n_active++;
-        }
-
-        try {
-            // a write in progress is interrupted at the next chunk when the server shuts down
-            save_impl(*cur.state, cur.pinned, true);
-        } catch (const std::exception & e) {
-            SRV_ERR("failed to save prompt to disk: %s\n", e.what());
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            queued.erase(cur.name);
-            n_active--;
-        }
-        cv_done.notify_all();
-    }
-}
-
-void server_prompt_cache_disk::enqueue(std::shared_ptr<const server_prompt_cache_state> state, bool pinned) {
-    if (!state || state->prompt.tokens.empty() || state->data.main.empty() || state->prompt.lora_changed) {
-        return;
-    }
-
-    const std::string name = make_name(compat, state->prompt.tokens.get_hash(state->prompt.tokens.size()));
-
-    std::lock_guard<std::mutex> lock(mutex);
-
-    if (queued.count(name) > 0 || writing.count(name) > 0) {
-        return;
-    }
-    for (const auto & entry : entries) {
-        if (entry.name == name) {
-            return;
-        }
-    }
-
-    if (workers.empty()) {
-        for (size_t i = 0; i < n_workers; i++) {
-            workers.emplace_back([this]() { worker_loop(); });
-        }
-    }
-
-    queued.insert(name);
-    queue.push_back({ std::move(state), name, pinned });
-    cv_work.notify_one();
-}
-
-void server_prompt_cache_disk::wait() {
-    std::unique_lock<std::mutex> lock(mutex);
-    cv_done.wait(lock, [this]() { return queue.empty() && n_active == 0; });
-}
-
-bool server_prompt_cache_disk::busy(const server_prompt_cache_state & state) const {
-    if (state.prompt.tokens.empty()) {
-        return false;
-    }
-
-    const std::string name = make_name(compat, state.prompt.tokens.get_hash(state.prompt.tokens.size()));
-
-    std::lock_guard<std::mutex> lock(mutex);
-    return queued.count(name) > 0 || writing.count(name) > 0;
-}
-
-bool server_prompt_cache_disk::has(const server_tokens & tokens) const {
-    if (tokens.empty()) {
-        return false;
-    }
-
-    const std::string name = make_name(compat, tokens.get_hash(tokens.size()));
-
-    std::lock_guard<std::mutex> lock(mutex);
-    if (queued.count(name) > 0 || writing.count(name) > 0) {
-        return true;
-    }
-
-    return std::any_of(entries.begin(), entries.end(), [&name](const auto & entry) {
-        return entry.name == name;
-    });
-}
-
-std::vector<server_prompt_cache_disk_entry> server_prompt_cache_disk::snapshot() const {
-    std::lock_guard<std::mutex> lock(mutex);
-    return std::vector<server_prompt_cache_disk_entry>(entries.begin(), entries.end());
-}
-
-void server_prompt_cache_disk::scan() {
-    size_t n_usable = 0;
+void server_prompt_cache_disk::refresh() {
+    entry_list known = std::move(entries);
+    entries.clear();
 
     std::error_code ec;
     for (const auto & file : fs::directory_iterator(dir, ec)) {
@@ -379,33 +195,51 @@ void server_prompt_cache_disk::scan() {
         }
 
         const std::string name = file.path().filename().string();
-        const bool is_compat   = string_starts_with(name, compat + "-");
 
-        // left by a server that was killed while saving
-        if (is_compat && string_ends_with(name, FILE_EXT_TMP)) {
+        // a file is written under the lock, so this one was left by a server that was killed
+        if (std::regex_match(name, re_file_name_tmp)) {
             fs::remove(file.path(), ec);
             continue;
         }
 
-        if (!string_ends_with(name, FILE_EXT)) {
+        if (!std::regex_match(name, re_file_name)) {
+            continue;
+        }
+
+        const auto size_file = file.file_size(ec);
+        if (ec || size_file > SIZE_MAX) {
             continue;
         }
 
         server_prompt_cache_disk_entry entry;
         entry.name   = name;
-        entry.size   = file.file_size(ec);
+        entry.size   = size_file;
         entry.t_used = file.last_write_time(ec);
 
-        if (is_compat) {
-            try {
-                std::ifstream in(file.path(), std::ios::binary);
-                read_header(in, compat, entry);
-            } catch (const std::exception & e) {
-                SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
-                fs::remove(file.path(), ec);
-                continue;
+        if (string_starts_with(name, compat + "-")) {
+            const auto it = std::find_if(known.begin(), known.end(), [&entry](const auto & cur) {
+                return cur.name == entry.name && cur.size == entry.size;
+            });
+
+            if (it != known.end() && !it->tokens.empty()) {
+                // the header of a known file is not read again
+                entry.tokens = std::move(it->tokens);
+                known.erase(it);
+            } else {
+                try {
+                    std::ifstream in(file.path(), std::ios::binary);
+                    read_header(in, compat, has_mtmd, entry);
+                } catch (const std::ios_base::failure & e) {
+                    SRV_WRN("skipping '%s': %s\n", name.c_str(), e.what());
+                } catch (const std::bad_alloc & e) {
+                    SRV_ERR("failed to allocate memory for '%s': %s\n", name.c_str(), e.what());
+                    entry.tokens.clear();
+                } catch (const std::exception & e) {
+                    SRV_WRN("removing '%s': %s\n", name.c_str(), e.what());
+                    fs::remove(file.path(), ec);
+                    continue;
+                }
             }
-            n_usable++;
         }
 
         entries.push_back(std::move(entry));
@@ -414,18 +248,11 @@ void server_prompt_cache_disk::scan() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
-
-    SRV_INF("disk prompt cache '%s': %zu prompts, %zu files of other models, %.3f MiB (limit: %.3f MiB)\n",
-            dir.string().c_str(), n_usable, entries.size() - n_usable, size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+    dir_mtime = fs::last_write_time(dir, ec);
 }
 
 size_t server_prompt_cache_disk::size() const {
-    std::lock_guard<std::mutex> lock(mutex);
-    return size_unlocked();
-}
-
-size_t server_prompt_cache_disk::size_unlocked() const {
-    size_t res = writing_size;
+    size_t res = 0;
 
     for (const auto & entry : entries) {
         res += entry.size;
@@ -434,14 +261,21 @@ size_t server_prompt_cache_disk::size_unlocked() const {
     return res;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove_unlocked(entry_list::iterator it) {
+server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
+    server_prompt_cache_disk_stats res = stats;
+    res.n_files = entries.size();
+    res.size    = size();
+    return res;
+}
+
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(entry_list::iterator it) {
     std::error_code ec;
     fs::remove(dir / it->name, ec);
 
     return entries.erase(it);
 }
 
-void server_prompt_cache_disk::touch_unlocked(entry_list::iterator it) {
+void server_prompt_cache_disk::touch(entry_list::iterator it) {
     std::error_code ec;
     it->t_used = fs::file_time_type::clock::now();
     fs::last_write_time(dir / it->name, it->t_used, ec);
@@ -449,72 +283,56 @@ void server_prompt_cache_disk::touch_unlocked(entry_list::iterator it) {
     entries.splice(entries.end(), entries, it);
 }
 
-void server_prompt_cache_disk::pin_unlocked(entry_list::iterator it) {
-    if (it->pinned) {
-        return;
+// tool calls can put the last user message several tasks back
+static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_checkpoints(const server_prompt & prompt) {
+    std::vector<std::shared_ptr<const common_prompt_checkpoint>> res;
+    if (prompt.checkpoints.empty()) {
+        return res;
     }
 
-    const fs::path path = dir / it->name;
-    std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
-    if (!io.good()) {
-        SRV_WRN("failed to pin '%s': cannot open file\n", it->name.c_str());
-        return;
+    // not created by a task, e.g. loaded from a file: nothing is known about them
+    const int id_task = prompt.checkpoints.back()->id_task;
+    if (id_task == -1) {
+        return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
     }
 
-    uint32_t magic = 0;
-    uint32_t version = 0;
-    uint64_t flags = 0;
-    io.read((char *) &magic, sizeof(magic));
-    io.read((char *) &version, sizeof(version));
-    io.read((char *) &flags, sizeof(flags));
-    if (!io.good() || magic != server_cache_disk_header().magic || version != 2) {
-        SRV_WRN("failed to pin '%s': unsupported file header\n", it->name.c_str());
-        return;
+    const common_prompt_checkpoint * ckpt_system = nullptr;
+    const common_prompt_checkpoint * ckpt_user   = nullptr;
+    for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->n_tokens <= prompt.n_system) {
+            ckpt_system = ckpt.get();
+        }
+        if (ckpt->n_tokens <= prompt.last_user_pos) {
+            ckpt_user = ckpt.get();
+        }
     }
 
-    flags |= SERVER_CACHE_DISK_FLAG_PINNED;
-    io.clear();
-    io.seekp((std::streamoff)(sizeof(magic) + sizeof(version)), std::ios::beg);
-    io.write((const char *) &flags, sizeof(flags));
-    io.flush();
-    if (!io.good()) {
-        SRV_WRN("failed to pin '%s': cannot write flags\n", it->name.c_str());
-        return;
+    for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
+            res.push_back(ckpt);
+        }
     }
 
-    it->pinned = true;
-    SRV_INF("pinned disk prompt cache entry '%s'\n", it->name.c_str());
+    return res;
 }
 
-void server_prompt_cache_disk::pin(const server_prompt_cache_disk_entry & entry) {
-    std::lock_guard<std::mutex> lock(mutex);
-
-    const auto it = std::find_if(entries.begin(), entries.end(), [&entry](const auto & cur) {
-        return cur.name == entry.name;
-    });
-    if (it == entries.end()) {
-        return;
-    }
-
-    pin_unlocked(it);
-}
-
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, bool pinned) {
-    return save_impl(state, pinned, false);
-}
-
-bool server_prompt_cache_disk::save_impl(const server_prompt_cache_state & state, bool pinned, bool cancelable) {
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const auto & tokens = state.prompt.tokens;
 
     if (tokens.empty() || state.data.main.empty()) {
         return false;
     }
+    if (!are_lora_equal(state.prompt.lora, lora)) {
+        stats.n_skips_lora++;
+        return false;
+    }
+    if (tokens.size() < (size_t) min_tokens) {
+        stats.n_skips_min_tokens++;
+        return false;
+    }
 
-    server_cache_disk_header header;
-    header.flags = pinned ? (uint64_t) SERVER_CACHE_DISK_FLAG_PINNED : 0;
-    header.hash  = tokens.get_hash(tokens.size());
-
-    const std::string name = make_name(compat, header.hash);
+    const auto checkpoints = select_checkpoints(state.prompt);
+    const std::string name = make_name(compat, tokens.get_hash());
 
     std::vector<char> tokens_data;
     try {
@@ -524,133 +342,55 @@ bool server_prompt_cache_disk::save_impl(const server_prompt_cache_state & state
         return false;
     }
 
-    const auto & hashes = tokens.get_prefix_hashes();
-
+    server_cache_disk_header header;
     header.n_tokens      = tokens.size();
-    header.n_hashes      = hashes.size();
-    header.n_checkpoints = state.prompt.checkpoints.size();
+    header.n_checkpoints = checkpoints.size();
     header.size_tokens   = tokens_data.size();
     header.size_main     = state.data.main.size();
     header.size_drft     = state.data.drft.size();
 
-    for (const auto & ckpt : state.prompt.checkpoints) {
+    for (const auto & ckpt : checkpoints) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
-    const size_t size_hashes = hashes.size() * sizeof(server_tokens::prefix_hash);
-    const size_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
 
-    std::unique_lock<std::mutex> lock(mutex);
-
-    if (writing.count(name) > 0) {
+    if (limit_size > 0 && size_file > limit_size) {
+        stats.n_skips_quota++;
+        SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
+                size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return false;
     }
 
-    for (auto it = entries.begin(); it != entries.end();) {
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->name == name) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
-            if ((pinned || pin_core) && !it->pinned) {
-                pin_unlocked(it);
-            }
-            touch_unlocked(it);
+            touch(it);
             return true;
         }
-
-        if (0 < it->n_tokens && it->n_tokens < tokens.size() && tokens.get_hash(it->n_tokens) == it->hash) {
-            if (it->pinned) {
-                ++it;
-            } else if (pin_core) {
-                SRV_TRC(" - keeping prefix prompt as pinned core on disk, '%s'\n", it->name.c_str());
-                pin_unlocked(it);
-                ++it;
-            } else if (writing.count(it->name) == 0) {
-                SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", it->n_tokens, it->name.c_str());
-                it = remove_unlocked(it);
-            } else {
-                ++it;
-            }
-        } else {
-            ++it;
-        }
     }
 
-    if (limit_size > 0) {
-        if (size_file > limit_size) {
-            SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
-                    size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
-            return false;
-        }
-
-        while (size_unlocked() + size_file > limit_size) {
-            auto it = std::find_if(entries.begin(), entries.end(), [this](const auto & e) {
-                return !e.pinned && writing.count(e.name) == 0;
-            });
-            if (it == entries.end()) {
-                SRV_WRN(" - disk cache size limit %.3f MiB reached, but all entries are pinned; keeping '%s'\n",
-                        limit_size / (1024.0 * 1024.0), name.c_str());
-                break;
-            }
-            SRV_TRC(" - making room on disk, removing oldest non-pinned file '%s' (size = %.3f MiB)\n",
-                    it->name.c_str(), it->size / (1024.0 * 1024.0));
-            remove_unlocked(it);
-        }
-    }
-
-    writing.insert(name);
-    writing_size += size_file;
-    lock.unlock();
+    const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / name;
     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
 
-    bool ok        = true;
-    bool cancelled = false;
-
     std::error_code ec;
     {
-        // chunks let a shutdown interrupt a multi-hundred-MiB state within tens of milliseconds
-        static constexpr size_t chunk_size = 4 * 1024 * 1024;
+        std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
 
-        // a large buffer keeps the writes of a multi-hundred-MiB state in few syscalls
-        std::vector<char> io_buf(1024 * 1024);
+        write_bytes(out, &header, sizeof(header));
+        write_bytes(out, tokens_data.data(), tokens_data.size());
+        write_bytes(out, state.data.main.data(), state.data.main.size());
+        write_bytes(out, state.data.drft.data(), state.data.drft.size());
 
-        std::ofstream out;
-        out.rdbuf()->pubsetbuf(io_buf.data(), io_buf.size());
-        out.open(path_tmp, std::ios::binary | std::ios::trunc);
-
-        const auto write_chunked = [&](const void * data, size_t size) {
-            const char * ptr = (const char *) data;
-
-            while (size > 0) {
-                if (cancelable && stopping.load(std::memory_order_relaxed)) {
-                    cancelled = true;
-                    ok        = false;
-                    return;
-                }
-
-                const size_t n = std::min(size, chunk_size);
-                write_bytes(out, ptr, n);
-                if (!out.good()) {
-                    ok = false;
-                    return;
-                }
-
-                ptr  += n;
-                size -= n;
-            }
-        };
-
-        write_chunked(&header, sizeof(header));
-        write_chunked(hashes.data(), size_hashes);
-        write_chunked(tokens_data.data(), tokens_data.size());
-        write_chunked(state.data.main.data(), state.data.main.size());
-        write_chunked(state.data.drft.data(), state.data.drft.size());
-
-        for (const auto & ckpt : state.prompt.checkpoints) {
-            if (!ok) {
-                break;
-            }
-
+        for (const auto & ckpt : checkpoints) {
             server_cache_disk_checkpoint ckpt_header;
             ckpt_header.n_tokens  = ckpt->n_tokens;
             ckpt_header.pos_min   = ckpt->pos_min;
@@ -659,213 +399,150 @@ bool server_prompt_cache_disk::save_impl(const server_prompt_cache_state & state
             ckpt_header.size_dft  = ckpt->data_dft.size();
             ckpt_header.size_spec = ckpt->data_spec.size();
 
-            write_chunked(&ckpt_header, sizeof(ckpt_header));
-            write_chunked(ckpt->data_tgt.data(), ckpt->data_tgt.size());
-            write_chunked(ckpt->data_dft.data(), ckpt->data_dft.size());
-            write_chunked(ckpt->data_spec.data(), ckpt->data_spec.size());
-        }
-
-        out.flush();
-        if (ok && !out.good()) {
-            ok = false;
+            write_bytes(out, &ckpt_header, sizeof(ckpt_header));
+            write_bytes(out, ckpt->data_tgt.data(), ckpt->data_tgt.size());
+            write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
+            write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
 
         out.close();
-    }
-
-    if (!ok) {
-        if (cancelled) {
-            SRV_INF(" - save cancelled, the server is shutting down, '%s'\n", name.c_str());
-        } else {
+        if (!out.good()) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
-        }
-        fs::remove(path_tmp, ec);
-    }
-
-    if (ok) {
-        // a reader never sees a half written file
-        fs::rename(path_tmp, path, ec);
-        if (ec) {
-            SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
             fs::remove(path_tmp, ec);
-            ok = false;
+            return false;
         }
     }
 
-    bool already = false;
-    bool added   = false;
-
-    if (ok) {
-        server_prompt_cache_disk_entry entry;
-        entry.name     = name;
-        entry.size     = size_file;
-        entry.t_used   = fs::last_write_time(path, ec);
-        entry.n_tokens = tokens.size();
-        entry.hash     = header.hash;
-        entry.hashes   = hashes;
-        entry.pinned   = pinned;
-
-        std::lock_guard<std::mutex> lock_commit(mutex);
-        writing.erase(name);
-        writing_size -= size_file;
-
-        // another writer may have saved this prompt or a prefix while this file was written
-        for (auto it = entries.begin(); it != entries.end();) {
-            if (it->name == name) {
-                touch_unlocked(it);
-                already = true;
-                break;
-            }
-
-            if (0 < it->n_tokens && it->n_tokens < tokens.size() && tokens.get_hash(it->n_tokens) == it->hash &&
-                    !it->pinned && writing.count(it->name) == 0) {
-                it = remove_unlocked(it);
-            } else {
-                ++it;
-            }
-        }
-
-        if (!already) {
-            entries.push_back(std::move(entry));
-            added = true;
-        }
-    } else {
-        std::lock_guard<std::mutex> lock_commit(mutex);
-        writing.erase(name);
-        writing_size -= size_file;
-    }
-    cv_done.notify_all();
-
-    if (!ok) {
+    // a reader never sees a half written file
+    fs::rename(path_tmp, path, ec);
+    if (ec) {
+        SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
+        fs::remove(path_tmp, ec);
         return false;
     }
 
-    if (already) {
-        return true;
+    server_prompt_cache_disk_entry entry;
+    entry.name   = name;
+    entry.size   = size_file;
+    entry.t_used = fs::last_write_time(path, ec);
+
+    // same as what refresh() reads from the file, a clone would also copy the media data
+    llama_tokens packed(tokens_data.size() / sizeof(llama_token));
+    memcpy(packed.data(), tokens_data.data(), tokens_data.size());
+    entry.tokens = server_tokens::deserialize(packed, has_mtmd);
+
+    for (auto it = entries.begin(); it != entries.end();) {
+        const size_t n_cur = it->tokens.size();
+        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
+            SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
+            it = remove(it);
+        } else {
+            ++it;
+        }
     }
 
-    if (added) {
-        SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
+    if (limit_size > 0) {
+        while (!entries.empty() && size() > limit_size - size_file) {
+            SRV_TRC(" - making room on disk, removing oldest file '%s' (size = %.3f MiB)\n",
+                    entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
+            remove(entries.begin());
+            stats.n_evictions++;
+        }
     }
+
+    entries.push_back(std::move(entry));
+    dir_mtime = fs::last_write_time(dir, ec);
+
+    stats.n_saves++;
+    stats.size_saved += size_file;
+    stats.t_save     += ggml_time_us() - t_start;
+
+    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
 
     return true;
 }
 
-bool server_prompt_cache_disk::load(const server_prompt_cache_disk_entry & entry, server_prompt_cache_state & state) {
-    std::ifstream in;
-    server_prompt_cache_disk_entry cur;
+static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_keep_best) {
+    return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
+}
 
-    {
-        std::lock_guard<std::mutex> lock(mutex);
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
+    auto   it_best       = entries.end();
+    size_t n_prefix_best = n_prefix_min + min_tokens;
 
-        const auto it = std::find_if(entries.begin(), entries.end(), [&entry](const auto & e) {
-            return e.name == entry.name;
-        });
-        if (it == entries.end()) {
-            return false;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const size_t n_cur = it->tokens.size();
+        if (n_cur == 0 || n_cur > n_tokens_max) {
+            continue;
         }
 
-        cur = *it;
+        const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
-        // open while the file cannot be removed by a background save
-        in.open(dir / cur.name, std::ios::binary);
-        if (!in.good()) {
-            SRV_WRN("removing '%s': cannot open file\n", cur.name.c_str());
-            remove_unlocked(it);
+        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
+            n_prefix_best = n_prefix_cur;
+            it_best       = it;
+        }
+    }
+
+    return it_best;
+}
+
+bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
+    return find(tokens, n_prefix_min, n_tokens_max, f_keep_min) != entries.end();
+}
+
+bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min) {
+    if (find(tokens, n_prefix_min, n_tokens_max, f_keep_min) == entries.end()) {
+        std::error_code ec;
+        if (fs::last_write_time(dir, ec) == dir_mtime && !ec) {
             return false;
         }
     }
 
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, f_keep_min);
+    if (it == entries.end()) {
+        return false;
+    }
+
+    SRV_TRC(" - found better prompt on disk with length %zu\n", it->tokens.size());
+
+    return read(it, state);
+}
+
+bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
     server_prompt_cache_state res;
 
+    const int64_t t_start = ggml_time_us();
+
     try {
-        const auto header = read_header(in, compat, cur);
+        std::ifstream in(dir / it->name, std::ios::binary);
 
-        llama_tokens tokens_data(header.size_tokens / sizeof(llama_token));
-        read_bytes(in, tokens_data.data(), header.size_tokens);
+        server_prompt_cache_disk_entry cur;
+        cur.name = it->name;
+        cur.size = it->size;
+        const auto header = read_header(in, compat, has_mtmd, cur);
 
-        res.prompt.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
-
-        if (res.prompt.tokens.size() != cur.n_tokens || res.prompt.tokens.get_hash(cur.n_tokens) != cur.hash) {
-            throw std::runtime_error("the tokens do not match the hash");
-        }
+        res.prompt.tokens = std::move(cur.tokens);
 
         res.data.main.resize(header.size_main);
         res.data.drft.resize(header.size_drft);
+        read_bytes(in, res.data.main.data(), header.size_main);
+        read_bytes(in, res.data.drft.data(), header.size_drft);
 
-        const std::streampos off_main = in.tellg();
-        const std::streampos off_drft = off_main + (std::streamoff) header.size_main;
-        const std::streampos off_ckpt = off_drft + (std::streamoff) header.size_drft;
-
-        const fs::path path = dir / cur.name;
-        const size_t   n_read_threads = std::max<size_t>(1, std::min<size_t>(n_workers, 4));
-
-        auto read_blob = [&](std::streampos off, void * dst, size_t size) {
-            if (size == 0) {
-                return;
-            }
-
-            const size_t n_thr = size >= 32 * 1024 * 1024 ? n_read_threads : 1;
-            if (n_thr == 1) {
-                std::ifstream in_blob(path, std::ios::binary);
-                in_blob.seekg(off);
-                read_bytes(in_blob, dst, size);
-                return;
-            }
-
-            std::atomic<bool> failed{false};
-            std::string err;
-            std::mutex err_mutex;
-            std::vector<std::thread> readers;
-            readers.reserve(n_thr);
-
-            const size_t chunk = (size + n_thr - 1) / n_thr;
-            for (size_t i = 0; i < n_thr; i++) {
-                const size_t start = i * chunk;
-                if (start >= size) {
-                    break;
-                }
-                const size_t len = std::min(chunk, size - start);
-                readers.emplace_back([&, start, len]() {
-                    if (failed.load(std::memory_order_relaxed)) {
-                        return;
-                    }
-                    try {
-                        std::ifstream in_blob(path, std::ios::binary);
-                        in_blob.seekg(off + (std::streamoff) start);
-                        read_bytes(in_blob, (char *) dst + start, len);
-                    } catch (const std::exception & e) {
-                        bool expected = false;
-                        if (failed.compare_exchange_strong(expected, true)) {
-                            std::lock_guard<std::mutex> lock(err_mutex);
-                            err = e.what();
-                        }
-                    }
-                });
-            }
-
-            for (auto & t : readers) {
-                t.join();
-            }
-
-            if (failed.load()) {
-                throw std::runtime_error(err);
-            }
-        };
-
-        read_blob(off_main, res.data.main.data(), header.size_main);
-        read_blob(off_drft, res.data.drft.data(), header.size_drft);
-
-        in.seekg(off_ckpt);
-        uint64_t size_checkpoints = 0;
+        uint64_t remaining = header.size_checkpoints;
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
             server_cache_disk_checkpoint ckpt_header;
+            consume_bytes(remaining, sizeof(ckpt_header));
             read_bytes(in, &ckpt_header, sizeof(ckpt_header));
-
-            size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
-            if (size_checkpoints > header.size_checkpoints) {
-                throw std::runtime_error("invalid checkpoint size");
-            }
+            consume_bytes(remaining, ckpt_header.size_tgt);
+            consume_bytes(remaining, ckpt_header.size_dft);
+            consume_bytes(remaining, ckpt_header.size_spec);
 
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
             ckpt->n_tokens = ckpt_header.n_tokens;
@@ -880,33 +557,28 @@ bool server_prompt_cache_disk::load(const server_prompt_cache_disk_entry & entry
 
             res.prompt.checkpoints.push_back(std::move(ckpt));
         }
+        if (remaining != 0) {
+            throw std::runtime_error("invalid checkpoint size");
+        }
+    } catch (const std::ios_base::failure & e) {
+        SRV_WRN("skipping '%s': %s\n", it->name.c_str(), e.what());
+        return false;
     } catch (const std::bad_alloc & e) {
-        SRV_ERR("failed to allocate memory for '%s': %s\n", cur.name.c_str(), e.what());
+        SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
         return false;
     } catch (const std::exception & e) {
-        SRV_WRN("removing '%s': %s\n", cur.name.c_str(), e.what());
-
-        std::lock_guard<std::mutex> lock(mutex);
-        const auto it = std::find_if(entries.begin(), entries.end(), [&cur](const auto & e) {
-            return e.name == cur.name;
-        });
-        if (it != entries.end()) {
-            remove_unlocked(it);
-        }
+        SRV_WRN("removing '%s': %s\n", it->name.c_str(), e.what());
+        remove(it);
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        const auto it = std::find_if(entries.begin(), entries.end(), [&cur](const auto & e) {
-            return e.name == cur.name;
-        });
-        if (it != entries.end()) {
-            touch_unlocked(it);
-        }
-    }
+    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), it->name.c_str());
 
-    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", cur.n_tokens, cur.size / (1024.0 * 1024.0), cur.name.c_str());
+    stats.n_loads++;
+    stats.size_loaded += it->size;
+    stats.t_load      += ggml_time_us() - t_start;
+
+    touch(it);
 
     state = std::move(res);
 
@@ -932,15 +604,21 @@ static void compat_add_file(std::string & buf, const std::string & path) {
     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
 }
 
-std::string server_prompt_cache_disk_compat(const common_params & params) {
+std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
     std::string buf;
 
-    compat_add(buf, (uint32_t) LLAMA_STATE_SEQ_VERSION);
-    compat_add(buf, (uint64_t) server_tokens::hash_block_size);
-
+    compat_add(buf, id_tgt);
     compat_add_file(buf, params.model.path);
     compat_add_file(buf, params.mmproj.path);
     compat_add_file(buf, params.speculative.draft.mparams.path);
+    compat_add(buf, (uint8_t) id_dft.has_value());
+    if (id_dft) {
+        compat_add(buf, *id_dft);
+        compat_add(buf, (uint64_t) params.speculative.types.size());
+        for (const auto type : params.speculative.types) {
+            compat_add(buf, (int32_t) type);
+        }
+    }
 
     for (const auto & lora : params.lora_adapters) {
         compat_add_file(buf, lora.path);
@@ -954,18 +632,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
     compat_add(buf, params.control_vector_layer_start);
     compat_add(buf, params.control_vector_layer_end);
 
-    compat_add(buf, (int32_t) params.cache_type_k);
-    compat_add(buf, (int32_t) params.cache_type_v);
     compat_add(buf, (uint8_t) params.swa_full);
-
-    compat_add(buf, params.rope_freq_base);
-    compat_add(buf, params.rope_freq_scale);
-    compat_add(buf, (int32_t) params.rope_scaling_type);
-    compat_add(buf, params.yarn_ext_factor);
-    compat_add(buf, params.yarn_attn_factor);
-    compat_add(buf, params.yarn_beta_fast);
-    compat_add(buf, params.yarn_beta_slow);
-    compat_add(buf, params.yarn_orig_ctx);
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }
@@ -978,7 +645,7 @@ size_t server_prompt_cache::size() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state->size();
+        res += state.size();
     }
 
     return res;
@@ -988,7 +655,7 @@ size_t server_prompt_cache::n_tokens() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state->prompt.n_tokens();
+        res += state.prompt.n_tokens();
     }
 
     return res;
@@ -997,9 +664,9 @@ size_t server_prompt_cache::n_tokens() const {
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = (*it)->prompt.tokens.get_common_prefix(prompt.tokens);
+        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal((*it)->prompt.lora, prompt.lora)) {
+        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
             return nullptr;
         }
@@ -1022,9 +689,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
-        const int len = (*it)->prompt.tokens.get_common_prefix(prompt.tokens);
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) (*it)->prompt.tokens.size() && are_lora_equal((*it)->prompt.lora, prompt.lora)) {
+        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
@@ -1037,7 +704,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    (*states.front()).size() / (1024.0 * 1024.0));
+                    states.front().size() / (1024.0 * 1024.0));
 
             pop_oldest();
         }
@@ -1062,28 +729,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    states.push_back(std::make_shared<server_prompt_cache_state>(server_prompt_cache_state{
-        /*.prompt =*/ {
-            /*.tokens       =*/ prompt.tokens.clone(),
-            /*.checkpoints  =*/ prompt.checkpoints,
-            /*.lora         =*/ prompt.lora,
-            /*.lora_changed =*/ prompt.lora_changed,
-        },
+    states.push_back({
+        /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
-    }));
+    });
 
-    return states.back().get();
+    return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const std::shared_ptr<server_prompt_cache_state> & state) {
-    if (!disk || state->prompt.lora_changed) {
-        return;
+void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+    if (disk) {
+        disk->save(state);
     }
-
-    disk->enqueue(state, disk->pin_core);
 }
 
 void server_prompt_cache::flush_to_disk() {
@@ -1092,131 +752,19 @@ void server_prompt_cache::flush_to_disk() {
     }
 }
 
-bool server_prompt_cache::is_cached(const server_prompt & prompt) const {
-    if (prompt.tokens.empty()) {
-        return true;
-    }
-
-    for (const auto & state : states) {
-        // the same containment rule as alloc(): a longer cached prompt covers this one
-        if (state->prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size() &&
-                are_lora_equal(state->prompt.lora, prompt.lora)) {
-            return true;
-        }
-    }
-
-    return disk && disk->has(prompt.tokens);
-}
-
-size_t server_prompt_cache::get_cached_prefix(const server_prompt & prompt) const {
-    if (prompt.tokens.empty()) {
-        return 0;
-    }
-
-    size_t best = 0;
-
-    for (const auto & state : states) {
-        if (!are_lora_equal(state->prompt.lora, prompt.lora)) {
-            continue;
-        }
-        best = std::max(best, (size_t) state->prompt.tokens.get_common_prefix(prompt.tokens));
-    }
-
-    if (disk) {
-        for (const auto & entry : disk->snapshot()) {
-            if (entry.n_tokens == 0) {
-                continue;
-            }
-            best = std::max(best, (size_t) prompt.tokens.get_common_prefix_lower(entry.hashes));
-        }
-    }
-
-    return best;
-}
-
 void server_prompt_cache::pop_oldest() {
     save_to_disk(states.front());
     states.pop_front();
 }
 
-void server_prompt_cache::load_from_disk(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, size_t lcp_slot, int32_t n_ctx_slot) {
-    size_t lcp_best = lcp_slot;
-
-    for (const auto & state : states) {
-        if (lora_should_clear_cache(state->prompt.lora, lora_new)) {
-            continue;
-        }
-        lcp_best = std::max(lcp_best, (size_t) state->prompt.tokens.get_common_prefix(tokens_new));
-    }
-
-    const auto entries = disk->snapshot();
-
-    const server_prompt_cache_disk_entry * entry_best = nullptr;
-    const server_prompt_cache_disk_entry * entry_rejected = nullptr;
-    size_t lcp_rejected = 0;
-    const char * reject_reason = "no prefix match";
-
-    for (const auto & entry : entries) {
-        if (entry.n_tokens == 0 || entry.n_tokens > (size_t) n_ctx_slot) {
-            if (entry.n_tokens > (size_t) n_ctx_slot && entry.n_tokens > 0) {
-                entry_rejected = &entry;
-                lcp_rejected = 0;
-                reject_reason = "entry exceeds n_ctx";
-            }
-            continue;
-        }
-
-        // only the hashes are known here, so this is a lower bound
-        const size_t lcp_cur = tokens_new.get_common_prefix_lower(entry.hashes);
-
-        // don't trash large prompts, but allow reusing a meaningful absolute prefix
-        if (lcp_cur < 0.25f * entry.n_tokens && lcp_cur < 256) {
-            if (lcp_cur >= lcp_rejected) {
-                lcp_rejected = lcp_cur;
-                entry_rejected = &entry;
-                reject_reason = "lcp too small";
-            }
-            continue;
-        }
-
-        if (lcp_cur > lcp_best) {
-            lcp_best = lcp_cur;
-            entry_best = &entry;
-        }
-    }
-
-    if (!entry_best) {
-        if (entry_rejected) {
-            SRV_DBG("disk prompt cache miss: checked=%zu lcp_best=%zu reason=%s candidate='%s' candidate_tokens=%zu candidate_lcp=%zu new_tokens=%zu\n",
-                    entries.size(), lcp_best, reject_reason, entry_rejected->name.c_str(), entry_rejected->n_tokens, lcp_rejected, tokens_new.size());
-        } else {
-            SRV_DBG("disk prompt cache miss: checked=%zu lcp_best=%zu reason=no usable entries new_tokens=%zu\n",
-                    entries.size(), lcp_best, tokens_new.size());
-        }
-        return;
-    }
-
-    SRV_TRC(" - found better prompt on disk with length %zu, lcp >= %zu\n", entry_best->n_tokens, lcp_best);
-
-    server_prompt_cache_state loaded;
-    if (disk->load(*entry_best, loaded)) {
-        // disk states are only saved for the startup lora config
-        loaded.prompt.lora = lora_new;
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-        states.push_back(std::make_shared<server_prompt_cache_state>(std::move(loaded)));
-    } else {
-        SRV_WRN("disk prompt cache load failed: '%s' n_tokens=%zu lcp=%zu\n", entry_best->name.c_str(), entry_best->n_tokens, lcp_best);
-    }
-}
-
-std::list<std::shared_ptr<server_prompt_cache_state>>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
-    float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp) / tokens_new.size();
+    f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
+    float f_sim_best = float(lcp) / tokens_new.size();
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -1224,30 +772,19 @@ std::list<std::shared_ptr<server_prompt_cache_state>>::const_iterator server_pro
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
-        if (lora_should_clear_cache((*it)->prompt.lora, lora_new)) {
-            SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", (*it)->prompt.tokens.size());
+        if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
+            SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
         }
 
-        // the data cannot be cleared under a background save
-        if (disk && disk->busy(**it)) {
-            SRV_TRC("   - prompt with length %7zu, skipping, being saved\n", (*it)->prompt.tokens.size());
-            continue;
-        }
+        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
-        const int lcp_cur = (*it)->prompt.tokens.get_common_prefix(tokens_new);
-
-        const float f_keep_cur = float(lcp_cur) / (*it)->prompt.tokens.size();
+        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", (*it)->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts, but allow reusing a meaningful absolute prefix
-        if (f_keep_cur < 0.25f && lcp_cur < 256) {
-            continue;
-        }
-
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -1263,38 +800,47 @@ std::list<std::shared_ptr<server_prompt_cache_state>>::const_iterator server_pro
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
     int lcp = 0;
+    float f_keep = -1.0f;
+    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
+        return true;
+    }
 
-    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
+    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
     int lcp_best = 0;
+    float f_keep_best = -1.0f;
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
 
-    // disk cache is only valid for the startup lora config
-    if (disk && !lora_should_clear_cache(lora_init, lora_new)) {
-        const int32_t n_ctx_limit = n_ctx_slot > 0 ? n_ctx_slot : INT32_MAX;
-        int lcp_disk = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new)
-            ? 0 : prompt.tokens.get_common_prefix(tokens_new);
-        load_from_disk(tokens_new, lora_new, (size_t) lcp_disk, n_ctx_limit);
+    if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+        server_prompt_cache_state state;
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+            state.prompt.lora = disk->lora;
+            lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+            states.push_back(std::move(state));
+            it_found = std::prev(states.cend());
+        }
     }
 
-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
-
-    auto it_best = states.end();
-    if (it_found != states.cend()) {
-        // convert const_iterator to iterator for erase/splice
-        it_best = states.begin();
-        std::advance(it_best, std::distance(states.cbegin(), it_found));
-        it_best = states.erase(it_best, it_best);
-    }
+    // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
+    const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
+        const bool has_draft_state = !it_best->data.drft.empty();
+        if (has_draft_state != (ctx_dft != nullptr)) {
+            SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
+            states.erase(it_best);
+            return true;
+        }
+
         {
-            const auto & data = (*it_best)->data.main;
+            const auto & data = it_best->data.main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -1306,11 +852,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         {
-            const auto & data = (*it_best)->data.drft;
+            const auto & data = it_best->data.drft;
 
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
+            if (ctx_dft) {
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
@@ -1324,15 +868,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
 
         // the whole cached prompt is a prefix of the new one
-        if (lcp_best == (int) (*it_best)->prompt.tokens.size()) {
+        if (lcp_best == (int) it_best->prompt.tokens.size()) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        // keep the state in RAM: the next request often needs the same prompt, and a disk reload costs seconds
-        prompt = (*it_best)->prompt.clone();
+        prompt = std::move(it_best->prompt);
 
-        // move to the back so the least recently restored prompt is evicted first
-        states.splice(states.end(), states, it_best);
+        states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -1343,7 +885,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", (*states.front()).size() / (1024.0 * 1024.0));
+            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
             pop_oldest();
         }
@@ -1358,7 +900,7 @@ void server_prompt_cache::update() {
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, (*states.front()).size() / (1024.0 * 1024.0));
+                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
             pop_oldest();
         }
@@ -1369,7 +911,7 @@ void server_prompt_cache::update() {
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
-                (const void *) state.get(), state->prompt.n_tokens(), state->prompt.checkpoints.size(), state->size() / (1024.0 * 1024.0));
+                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
 }
 
@@ -1517,7 +1059,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
 
     return { ret->id, update_cache };
 }

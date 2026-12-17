@@ -311,86 +311,6 @@ f16vec4 dequantFuncTQ2_0_v(const in decodeBufTQ2_0 bl, const in uint blockCoords
 
     return bl.block.d * (f16vec4(q) - f16vec4(1.0));
 }
- 
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ3_1S {
-   readonly block_tq3_1s block;
-};
-
-float16_t dequantFuncTQ3_1S(const in decodeBufTQ3_1S bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float16_t centroids[8] = float16_t[8](
-        float16_t(-1.996684), float16_t(-1.291398), float16_t(-0.740341), float16_t(-0.247508),
-        float16_t( 0.230106), float16_t( 0.725222), float16_t( 1.277503), float16_t( 1.988943)
-    );
-    const uint j = coordInBlock[1];
-    const uint g = (j >> 3) * 3u;
-    const uint pck = uint(bl.block.qs[g])
-                   | (uint(bl.block.qs[g + 1u]) << 8)
-                   | (uint(bl.block.qs[g + 2u]) << 16);
-    const uint ci = (pck >> ((j & 7u) * 3u)) & 7u;
-    const float16_t d = (j < 16u) ? bl.block.d0 : bl.block.d1;
-    return d * centroids[ci];
-}
-
-f16vec4 dequantFuncTQ3_1S_v(const in decodeBufTQ3_1S bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float16_t centroids[8] = float16_t[8](
-        float16_t(-1.996684), float16_t(-1.291398), float16_t(-0.740341), float16_t(-0.247508),
-        float16_t( 0.230106), float16_t( 0.725222), float16_t( 1.277503), float16_t( 1.988943)
-    );
-    const uint j0 = coordInBlock[1];
-    f16vec4 v;
-    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-        const uint j = j0 + k;
-        const uint g = (j >> 3) * 3u;
-        const uint pck = uint(bl.block.qs[g])
-                       | (uint(bl.block.qs[g + 1u]) << 8)
-                       | (uint(bl.block.qs[g + 2u]) << 16);
-        const uint ci = (pck >> ((j & 7u) * 3u)) & 7u;
-        const float16_t d = (j < 16u) ? bl.block.d0 : bl.block.d1;
-        v[k] = d * centroids[ci];
-    }
-    return v;
-}
-
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ4_1S {
-   readonly block_tq4_1s block;
-};
-
-float16_t dequantFuncTQ4_1S(const in decodeBufTQ4_1S bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float16_t centroids[16] = float16_t[16](
-        float16_t(-2.732590), float16_t(-2.069017), float16_t(-1.618046), float16_t(-1.256231),
-        float16_t(-0.942340), float16_t(-0.656759), float16_t(-0.388048), float16_t(-0.128395),
-        float16_t( 0.128395), float16_t( 0.388048), float16_t( 0.656759), float16_t( 0.942340),
-        float16_t( 1.256231), float16_t( 1.618046), float16_t( 2.069017), float16_t( 2.732590)
-    );
-    const uint j = coordInBlock[1];
-    const uint b = uint(bl.block.qs[j / 2]);
-    const uint ci = (j & 1u) == 0u ? (b & 0xFu) : (b >> 4u);
-    const float16_t d = (j < 16u) ? bl.block.d0 : bl.block.d1;
-    return d * centroids[ci];
-}
-
-f16vec4 dequantFuncTQ4_1S_v(const in decodeBufTQ4_1S bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float16_t centroids[16] = float16_t[16](
-        float16_t(-2.732590), float16_t(-2.069017), float16_t(-1.618046), float16_t(-1.256231),
-        float16_t(-0.942340), float16_t(-0.656759), float16_t(-0.388048), float16_t(-0.128395),
-        float16_t( 0.128395), float16_t( 0.388048), float16_t( 0.656759), float16_t( 0.942340),
-        float16_t( 1.256231), float16_t( 1.618046), float16_t( 2.069017), float16_t( 2.732590)
-    );
-    const uint j0 = coordInBlock[1];
-    f16vec4 v;
-    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-        const uint j = j0 + k;
-        const uint b = uint(bl.block.qs[j / 2]);
-        const uint ci = (j & 1u) == 0u ? (b & 0xFu) : (b >> 4u);
-        const float16_t d = (j < 16u) ? bl.block.d0 : bl.block.d1;
-        v[k] = d * centroids[ci];
-    }
-    return v;
-}
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufQ2_K {
    readonly block_q2_K block;
@@ -550,6 +470,8 @@ const uint shAscales_stride = (BM + 2);
 // 1 scale per 32 elements -> 8 scales per block, per row
 shared vec2 shAscales[8 * shAscales_stride];
 uvec4 row_v;
+// Scales are stored at row % BM, where the decode reads them, because a tile row can start at any row.
+uint scale_row;
 #endif
 
 #if defined(DATA_A_Q4_K)
@@ -563,6 +485,7 @@ void fetch_scalesQ4_K(uint ir_BM, uint pos_a, uint stride_a, uint block_k, uint 
     uint tid_row = tid / tids_per_row;
 
     uint row = ir_BM + tid_row;
+    scale_row = row % BM;
     uint block_index = pos_a + row * stride_a + (block_k / QUANT_K);
     if (in_bounds || row < p.M) {
         row_v = data_a_q4_k_packed128[block_index].q4k[0];
@@ -580,6 +503,7 @@ void fetch_scalesQ5_K(uint ir_BM, uint pos_a, uint stride_a, uint block_k, uint 
     uint tid_row = tid / tids_per_row;
 
     uint row = ir_BM + tid_row;
+    scale_row = row % BM;
     uint block_index = pos_a + row * stride_a + (block_k / QUANT_K);
     if (in_bounds || row < p.M) {
         row_v = data_a_q5_k_packed128[block_index].q5k[0];
@@ -595,7 +519,6 @@ void store_scalesQ4_K(uint tid)
     uint tids_per_row = BLOCK_SIZE / BM;
     uint is_per_tid = 8 / tids_per_row;
     uint is_start = is_per_tid * (tid % tids_per_row);
-    uint tid_row = tid / tids_per_row;
 
     [[unroll]] for (uint idx = 0; idx < is_per_tid; ++idx) {
         uint is = idx + is_start;
@@ -623,7 +546,7 @@ void store_scalesQ4_K(uint tid)
 
         const float d = loadd.x * float(sc);
         const float m = loadd.y * float(mbyte);
-        shAscales[is * shAscales_stride + tid_row] = vec2(d,m);
+        shAscales[is * shAscales_stride + scale_row] = vec2(d,m);
     }
 
     barrier();
@@ -1492,281 +1415,18 @@ f16vec4 dequantFuncNVFP4_v(const in decodeBufNVFP4 bl, const in uint blockCoords
 }
 #endif
 
-// Not gated behind DATA_A_TURBO3_0: unlike get_rows/cpy variants, the FA cm2
-// shader (flash_attn_cm2.comp) compiles a single pipeline that switches over
-// every K/V type at runtime via spec constants, so this decode helper (and
-// its _v counterpart below) must always be available there, the same way
-// dequantFuncQ8_0/dequantFuncQ4_0/etc. above are unguarded. DATA_A_TURBO3_0
-// itself stays gated in types.glsl, so this doesn't affect the A_TYPE/QUANT_K
-// aliasing used by the get_rows/cpy/set_rows paths.
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO3_0 {
-   block_turbo3_0 block;
+#if defined(DATA_A_F8_E4M3)
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer decodeBufF8_E4M3 {
+   uint8_t block;
 };
 
-float16_t dequantFuncTURBO3_0(const in decodeBufTURBO3_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
-    const float centroids[8] = float[8](
-        -0.190207, -0.118786, -0.066822, -0.021663,
-         0.021663,  0.066822,  0.118786,  0.190207
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-
-    // Extract 2-bit low index from qs (4 per byte)
-    const uint low2 = (uint(bl.block.qs[j / 4]) >> ((j % 4) * 2)) & 0x3;
-
-    // Extract 1-bit high from signs (8 per byte)
-    const uint hi1 = (uint(bl.block.signs[j / 8]) >> (j % 8)) & 0x1;
-
-    // Combine to 3-bit index
-    const uint idx = low2 | (hi1 << 2);
-
-    return float16_t(centroids[idx] * norm);
+    return float16_t(e4m3_to_fp32(bl.block));
 }
+#endif
 
-f16vec4 dequantFuncTURBO3_0_v(const in decodeBufTURBO3_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    // Vector counterpart of dequantFuncTURBO3_0 above: decodes 4 consecutive
-    // elements at once. coordInBlock[1] is expected to be vec4-aligned
-    // (j % 4 == 0), matching every caller's stride, so all 4 elements share
-    // one qs byte (4 per byte) and one signs byte (8 per byte).
-    const float centroids[8] = float[8](
-        -0.190207, -0.118786, -0.066822, -0.021663,
-         0.021663,  0.066822,  0.118786,  0.190207
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-
-    const uint qs_byte  = uint(bl.block.qs[j / 4]);
-    const uint sgn_byte = uint(bl.block.signs[j / 8]);
-    const uint base = j & 0x7u;
-
-    const uint i0 = ((qs_byte     ) & 0x3) | (((sgn_byte >> (base    )) & 0x1u) << 2);
-    const uint i1 = ((qs_byte >> 2) & 0x3) | (((sgn_byte >> (base + 1)) & 0x1u) << 2);
-    const uint i2 = ((qs_byte >> 4) & 0x3) | (((sgn_byte >> (base + 2)) & 0x1u) << 2);
-    const uint i3 = ((qs_byte >> 6) & 0x3) | (((sgn_byte >> (base + 3)) & 0x1u) << 2);
-
-    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
-}
-
-// Not gated behind DATA_A_TURBO2_0, same reasoning as dequantFuncTURBO3_0 above.
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO2_0 {
-   block_turbo2_0 block;
-};
-
-float16_t dequantFuncTURBO2_0(const in decodeBufTURBO2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-
-    // 2-bit centroid index, 4 per byte
-    const uint idx = (uint(bl.block.qs[j / 4]) >> ((j % 4) * 2)) & 0x3;
-
-    return float16_t(centroids[idx] * norm);
-}
-
-f16vec4 dequantFuncTURBO2_0_v(const in decodeBufTURBO2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    // Vector counterpart of dequantFuncTURBO2_0 above: decodes 4 consecutive
-    // elements at once. coordInBlock[1] is expected to be vec4-aligned
-    // (j % 4 == 0), matching every caller's stride, so all 4 elements share
-    // one qs byte (4 per byte).
-    const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-
-    const uint qs_byte = uint(bl.block.qs[j / 4]);
-    const uint i0 = (qs_byte     ) & 0x3;
-    const uint i1 = (qs_byte >> 2) & 0x3;
-    const uint i2 = (qs_byte >> 4) & 0x3;
-    const uint i3 = (qs_byte >> 6) & 0x3;
-
-    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
-}
-
-// Not gated behind DATA_A_TURBO4_0, same reasoning as dequantFuncTURBO3_0 above.
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO4_0 {
-   block_turbo4_0 block;
-};
-
-float16_t dequantFuncTURBO4_0(const in decodeBufTURBO4_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float centroids[16] = float[16](
-        -0.241529, -0.182877, -0.143016, -0.111036,
-        -0.083292, -0.058050, -0.034299, -0.011349,
-         0.011349,  0.034299,  0.058050,  0.083292,
-         0.111036,  0.143016,  0.182877,  0.241529
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-
-    // 4-bit centroid index, nibble-packed (2 per byte)
-    const uint idx = (uint(bl.block.qs[j / 2]) >> ((j % 2) * 4)) & 0xF;
-
-    return float16_t(centroids[idx] * norm);
-}
-
-f16vec4 dequantFuncTURBO4_0_v(const in decodeBufTURBO4_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    // Vector counterpart of dequantFuncTURBO4_0 above: decodes 4 consecutive
-    // elements at once. coordInBlock[1] is expected to be vec4-aligned
-    // (j % 4 == 0), matching every caller's stride, so the 4 elements span
-    // exactly 2 consecutive qs bytes (2 nibbles per byte).
-    const float centroids[16] = float[16](
-        -0.241529, -0.182877, -0.143016, -0.111036,
-        -0.083292, -0.058050, -0.034299, -0.011349,
-         0.011349,  0.034299,  0.058050,  0.083292,
-         0.111036,  0.143016,  0.182877,  0.241529
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-
-    const uint b0 = uint(bl.block.qs[j / 2    ]);
-    const uint b1 = uint(bl.block.qs[j / 2 + 1]);
-
-    const uint i0 = (b0     ) & 0xF;
-    const uint i1 = (b0 >> 4) & 0xF;
-    const uint i2 = (b1     ) & 0xF;
-    const uint i3 = (b1 >> 4) & 0xF;
-
-    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
-}
-
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO5_0 {
-   block_turbo5_0 block;
-};
-
-float16_t dequantFuncTURBO5_0(const in decodeBufTURBO5_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float centroids[32] = float[32](
-        -0.288236, -0.237892, -0.204892, -0.179348,
-        -0.158003, -0.139353, -0.122569, -0.107141,
-        -0.092730, -0.079097, -0.066064, -0.053491,
-        -0.041269, -0.029304, -0.017515, -0.005827,
-         0.005827,  0.017515,  0.029304,  0.041269,
-         0.053491,  0.066064,  0.079097,  0.092730,
-         0.107141,  0.122569,  0.139353,  0.158003,
-         0.179348,  0.204892,  0.237892,  0.288236
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-    const uint mag = (uint(bl.block.qs[j / 2]) >> ((j % 2) * 4)) & 0xF;
-    const uint neg = (uint(bl.block.qh[j / 8]) >> (j % 8)) & 0x1;
-    const uint idx = neg != 0u ? (15u - mag) : (16u + mag);
-    return float16_t(centroids[idx] * norm);
-}
-
-f16vec4 dequantFuncTURBO5_0_v(const in decodeBufTURBO5_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float centroids[32] = float[32](
-        -0.288236, -0.237892, -0.204892, -0.179348,
-        -0.158003, -0.139353, -0.122569, -0.107141,
-        -0.092730, -0.079097, -0.066064, -0.053491,
-        -0.041269, -0.029304, -0.017515, -0.005827,
-         0.005827,  0.017515,  0.029304,  0.041269,
-         0.053491,  0.066064,  0.079097,  0.092730,
-         0.107141,  0.122569,  0.139353,  0.158003,
-         0.179348,  0.204892,  0.237892,  0.288236
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-    const uint b0 = uint(bl.block.qs[j / 2    ]);
-    const uint b1 = uint(bl.block.qs[j / 2 + 1]);
-    const uint s  = uint(bl.block.qh[j / 8]);
-    const uint base = j & 0x7u;
-    const uint m0 = (b0     ) & 0xFu; const uint n0 = (s >> (base    )) & 0x1u;
-    const uint m1 = (b0 >> 4) & 0xFu; const uint n1 = (s >> (base + 1u)) & 0x1u;
-    const uint m2 = (b1     ) & 0xFu; const uint n2 = (s >> (base + 2u)) & 0x1u;
-    const uint m3 = (b1 >> 4) & 0xFu; const uint n3 = (s >> (base + 3u)) & 0x1u;
-    const uint i0 = n0 != 0u ? (15u - m0) : (16u + m0);
-    const uint i1 = n1 != 0u ? (15u - m1) : (16u + m1);
-    const uint i2 = n2 != 0u ? (15u - m2) : (16u + m2);
-    const uint i3 = n3 != 0u ? (15u - m3) : (16u + m3);
-    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
-}
-
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO6_0 {
-   block_turbo6_0 block;
-};
-
-float16_t dequantFuncTURBO6_0(const in decodeBufTURBO6_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float centroids[64] = float[64](
-        -0.330935, -0.286417, -0.257865, -0.236198,
-        -0.218435, -0.203203, -0.189753, -0.177626,
-        -0.166522, -0.156230, -0.146600, -0.137517,
-        -0.128895, -0.120663, -0.112765, -0.105157,
-        -0.097801, -0.090663, -0.083717, -0.076940,
-        -0.070310, -0.063809, -0.057422, -0.051133,
-        -0.044929, -0.038798, -0.032729, -0.026710,
-        -0.020733, -0.014787, -0.008863, -0.002953,
-         0.002953,  0.008863,  0.014787,  0.020733,
-         0.026710,  0.032729,  0.038798,  0.044929,
-         0.051133,  0.057422,  0.063809,  0.070310,
-         0.076940,  0.083717,  0.090663,  0.097801,
-         0.105157,  0.112765,  0.120663,  0.128895,
-         0.137517,  0.146600,  0.156230,  0.166522,
-         0.177626,  0.189753,  0.203203,  0.218435,
-         0.236198,  0.257865,  0.286417,  0.330935
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-    const uint lo = (uint(bl.block.qs[j / 2]) >> ((j % 2) * 4)) & 0xF;
-    const uint hi = (uint(bl.block.qh[j / 4]) >> ((j % 4) * 2)) & 0x3;
-    return float16_t(centroids[lo | (hi << 4)] * norm);
-}
-
-f16vec4 dequantFuncTURBO6_0_v(const in decodeBufTURBO6_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const float centroids[64] = float[64](
-        -0.330935, -0.286417, -0.257865, -0.236198,
-        -0.218435, -0.203203, -0.189753, -0.177626,
-        -0.166522, -0.156230, -0.146600, -0.137517,
-        -0.128895, -0.120663, -0.112765, -0.105157,
-        -0.097801, -0.090663, -0.083717, -0.076940,
-        -0.070310, -0.063809, -0.057422, -0.051133,
-        -0.044929, -0.038798, -0.032729, -0.026710,
-        -0.020733, -0.014787, -0.008863, -0.002953,
-         0.002953,  0.008863,  0.014787,  0.020733,
-         0.026710,  0.032729,  0.038798,  0.044929,
-         0.051133,  0.057422,  0.063809,  0.070310,
-         0.076940,  0.083717,  0.090663,  0.097801,
-         0.105157,  0.112765,  0.120663,  0.128895,
-         0.137517,  0.146600,  0.156230,  0.166522,
-         0.177626,  0.189753,  0.203203,  0.218435,
-         0.236198,  0.257865,  0.286417,  0.330935
-    );
-    const float norm = float(bl.block.norm);
-    const uint j = coordInBlock[1];
-    const uint b0 = uint(bl.block.qs[j / 2    ]);
-    const uint b1 = uint(bl.block.qs[j / 2 + 1]);
-    const uint h  = uint(bl.block.qh[j / 4]);
-    const uint base = (j % 4u) * 2u;
-    const uint lo0 = (b0     ) & 0xFu; const uint hi0 = (h >> (base     )) & 0x3u;
-    const uint lo1 = (b0 >> 4) & 0xFu; const uint hi1 = (h >> (base + 2u)) & 0x3u;
-    const uint lo2 = (b1     ) & 0xFu; const uint hi2 = (h >> (base + 4u)) & 0x3u;
-    const uint lo3 = (b1 >> 4) & 0xFu; const uint hi3 = (h >> (base + 6u)) & 0x3u;
-    return f16vec4(norm * vec4(centroids[lo0 | (hi0 << 4)], centroids[lo1 | (hi1 << 4)],
-                               centroids[lo2 | (hi2 << 4)], centroids[lo3 | (hi3 << 4)]));
-}
-
-#if defined(DATA_A_TURBO2_0)
-#define dequantFuncA dequantFuncTURBO2_0
-#define dequantFuncA_v dequantFuncTURBO2_0_v
-#elif defined(DATA_A_TURBO3_0)
-#define dequantFuncA dequantFuncTURBO3_0
-#define dequantFuncA_v dequantFuncTURBO3_0_v
-#elif defined(DATA_A_TURBO4_0)
-#define dequantFuncA dequantFuncTURBO4_0
-#define dequantFuncA_v dequantFuncTURBO4_0_v
-#elif defined(DATA_A_TURBO5_0)
-#define dequantFuncA dequantFuncTURBO5_0
-#define dequantFuncA_v dequantFuncTURBO5_0_v
-#elif defined(DATA_A_TURBO6_0)
-#define dequantFuncA dequantFuncTURBO6_0
-#define dequantFuncA_v dequantFuncTURBO6_0_v
-#elif defined(DATA_A_Q1_0)
+#if defined(DATA_A_Q1_0)
 #define dequantFuncA dequantFuncQ1_0
 #define dequantFuncA_v dequantFuncQ1_0_v
 #elif defined(DATA_A_Q2_0)
@@ -1792,12 +1452,6 @@ f16vec4 dequantFuncTURBO6_0_v(const in decodeBufTURBO6_0 bl, const in uint block
 #elif defined(DATA_A_TQ2_0)
 #define dequantFuncA dequantFuncTQ2_0
 #define dequantFuncA_v dequantFuncTQ2_0_v
-#elif defined(DATA_A_TQ3_1S)
-#define dequantFuncA dequantFuncTQ3_1S
-#define dequantFuncA_v dequantFuncTQ3_1S_v
-#elif defined(DATA_A_TQ4_1S)
-#define dequantFuncA dequantFuncTQ4_1S
-#define dequantFuncA_v dequantFuncTQ4_1S_v
 #elif defined(DATA_A_Q2_K)
 #define dequantFuncA dequantFuncQ2_K
 #define dequantFuncA_v dequantFuncQ2_K_v
@@ -1852,4 +1506,6 @@ f16vec4 dequantFuncTURBO6_0_v(const in decodeBufTURBO6_0 bl, const in uint block
 #define dequantFuncA_v dequantFuncNVFP4_v
 #elif defined(DATA_A_F32)
 #define dequantFuncA dequantFuncF32
+#elif defined(DATA_A_F8_E4M3)
+#define dequantFuncA dequantFuncF8_E4M3
 #endif
