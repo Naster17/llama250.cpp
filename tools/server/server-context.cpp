@@ -26,9 +26,12 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
+#include <mutex>
+#include <set>
 #include <exception>
 #include <memory>
 #include <filesystem>
@@ -1152,6 +1155,14 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // background device -> host context-checkpoint eviction
+    std::mutex ckpt_evict_mutex;
+    std::condition_variable ckpt_evict_cv;
+    std::deque<std::shared_ptr<common_prompt_checkpoint>> ckpt_evict_queue;
+    std::set<const common_prompt_checkpoint *> ckpt_evict_pending;
+    std::thread ckpt_evict_thread;
+    bool ckpt_evict_stop = false;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1188,6 +1199,7 @@ private:
     }
 
     void destroy() {
+        ckpt_evict_stop_thread();
         flush_prompt_cache();
 
         spec.reset();
@@ -1697,6 +1709,14 @@ private:
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            if (params_base.cache_ckpt_device && params_base.cache_ckpt_device_mib != 0) {
+                if (params_base.cache_ckpt_device_mib < 0) {
+                    SRV_TRC("%s", "context checkpoints will use device (Vulkan/RPC) buffers, size limit: no limit\n");
+                } else {
+                    SRV_TRC("context checkpoints will use device (Vulkan/RPC) buffers, size limit: %d MiB\n",
+                            params_base.cache_ckpt_device_mib);
+                }
+            }
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -1708,6 +1728,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        ckpt_evict_start();
 
         if (!is_resume) {
             return init();
@@ -2768,6 +2790,182 @@ private:
         return true;
     }
 
+    void ckpt_evict_loop() {
+        while (true) {
+            std::shared_ptr<common_prompt_checkpoint> ckpt;
+            {
+                std::unique_lock<std::mutex> lock(ckpt_evict_mutex);
+                ckpt_evict_cv.wait(lock, [this]() {
+                    return ckpt_evict_stop || !ckpt_evict_queue.empty();
+                });
+                if (ckpt_evict_stop) {
+                    break;
+                }
+                ckpt = std::move(ckpt_evict_queue.front());
+                ckpt_evict_queue.pop_front();
+            }
+
+            const int64_t n_tokens = ckpt->get_n_tokens();
+            const size_t before   = ckpt->device_size();
+            const int64_t t_start = ggml_time_us();
+            const bool ok = ckpt->to_host();
+            const size_t after = ckpt->device_size();
+
+            {
+                std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
+                ckpt_evict_pending.erase(ckpt.get());
+            }
+
+            if (ok) {
+                SRV_INF("moved context checkpoint to host memory (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
+                        n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
+            } else {
+                SRV_WRN("failed to move context checkpoint to host memory (n_tokens = %" PRId64 ", %.3f MiB still in device)\n",
+                        n_tokens, (float) after / 1024 / 1024);
+            }
+        }
+    }
+
+    void ckpt_evict_start() {
+        if (!params_base.cache_ckpt_device || params_base.cache_ckpt_device_mib <= 0 ||
+            !params_base.cache_disk_path.empty() || !params_base.slot_save_path.empty()) {
+            return;
+        }
+        if (ckpt_evict_thread.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
+            ckpt_evict_stop = false;
+        }
+        ckpt_evict_thread = std::thread([this]() { ckpt_evict_loop(); });
+        SRV_INF("context checkpoint device-to-host eviction thread started (limit = %d MiB)\n",
+                params_base.cache_ckpt_device_mib);
+    }
+
+    void ckpt_evict_stop_thread() {
+        {
+            std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
+            ckpt_evict_stop = true;
+            ckpt_evict_queue.clear();
+            ckpt_evict_pending.clear();
+        }
+        ckpt_evict_cv.notify_all();
+        if (ckpt_evict_thread.joinable()) {
+            ckpt_evict_thread.join();
+        }
+    }
+
+    bool ckpt_evict_schedule(const std::shared_ptr<common_prompt_checkpoint> & ckpt) {
+        if (!ckpt || !ckpt->has_device()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
+        if (!ckpt_evict_thread.joinable() || ckpt_evict_stop) {
+            return false;
+        }
+        if (!ckpt_evict_pending.insert(ckpt.get()).second) {
+            return true;
+        }
+        ckpt_evict_queue.push_back(ckpt);
+        ckpt_evict_cv.notify_one();
+        return true;
+    }
+
+    // Makes room in the device checkpoint budget. Eviction is asynchronous: the
+    // oldest checkpoints are queued to the background thread and their device
+    // bytes are counted as pending, the server thread continues immediately.
+    // Returns false if the budget cannot fit `need_bytes` even after eviction.
+    bool checkpoint_device_make_room(server_slot & slot, size_t need_bytes) {
+        const int32_t limit_mib = params_base.cache_ckpt_device_mib;
+        if (limit_mib < 0) {
+            return true;
+        }
+        const size_t limit = (size_t) limit_mib * 1024ull * 1024ull;
+        if (need_bytes > limit) {
+            return false;
+        }
+
+        std::set<const common_prompt_checkpoint *> pending;
+        {
+            std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
+            pending = ckpt_evict_pending;
+        }
+
+        struct candidate {
+            std::shared_ptr<common_prompt_checkpoint> ckpt;
+            uint64_t order;
+            size_t bytes;
+        };
+        std::vector<candidate> candidates;
+        std::set<const common_prompt_checkpoint *> seen;
+        size_t used = 0;
+        size_t pending_bytes = 0;
+
+        auto collect = [&](server_prompt & prompt) {
+            for (auto & ckpt : prompt.checkpoints) {
+                if (!ckpt || !ckpt->has_device()) {
+                    continue;
+                }
+                if (!seen.insert(ckpt.get()).second) {
+                    continue;
+                }
+                const size_t bytes = ckpt->device_size();
+                if (bytes == 0) {
+                    continue;
+                }
+                used += bytes;
+                if (pending.count(ckpt.get())) {
+                    pending_bytes += bytes;
+                } else {
+                    candidates.push_back({ckpt, ckpt->get_device_order(), bytes});
+                }
+            }
+        };
+
+        for (auto & slot_i : slots) {
+            collect(slot_i.prompt);
+        }
+        if (prompt_cache) {
+            for (auto & state : prompt_cache->states) {
+                collect(state.prompt);
+            }
+        }
+
+        size_t projected = used > pending_bytes ? used - pending_bytes : 0;
+        if (projected + need_bytes <= limit) {
+            return true;
+        }
+
+        std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+            if (a.order != b.order) {
+                return a.order < b.order;
+            }
+            return a.ckpt.get() < b.ckpt.get();
+        });
+
+        size_t n_queued = 0;
+        for (const auto & c : candidates) {
+            if (projected + need_bytes <= limit) {
+                break;
+            }
+            if (!ckpt_evict_schedule(c.ckpt)) {
+                continue;
+            }
+            projected = projected > c.bytes ? projected - c.bytes : 0;
+            n_queued++;
+        }
+
+        if (projected + need_bytes <= limit) {
+            if (n_queued > 0) {
+                SLT_INF(slot, "queued %zu oldest context checkpoint(s) for background move to host memory (device checkpoint limit = %d MiB)\n",
+                        n_queued, limit_mib);
+            }
+            return true;
+        }
+        return false;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2833,8 +3031,42 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        // Disk/slot serialization needs the tensor payload in host memory.
+        // Device-resident checkpoints are opt-in via --cache-ckpt-device; when
+        // the per-device budget is exceeded the oldest checkpoints are moved
+        // back to host memory on the background eviction thread.
+        bool ckpt_on_device = params_base.cache_ckpt_device &&
+            params_base.cache_ckpt_device_mib != 0 &&
+            params_base.cache_disk_path.empty() &&
+            params_base.slot_save_path.empty();
+
+        if (ckpt_on_device) {
+            const llama_state_seq_flags host_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+            size_t need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
+            if (ctx_dft) {
+                need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
+            }
+            if (need_bytes == 0) {
+                ckpt_on_device = false;
+            } else if (params_base.cache_ckpt_device_mib > 0) {
+                const size_t limit = (size_t) params_base.cache_ckpt_device_mib * 1024ull * 1024ull;
+                if (need_bytes > limit) {
+                    SLT_INF(slot, "context checkpoint (%.3f MiB) exceeds device checkpoint limit (%d MiB), keeping it in host memory\n",
+                            need_bytes / 1024.0 / 1024.0, params_base.cache_ckpt_device_mib);
+                    ckpt_on_device = false;
+                } else if (!checkpoint_device_make_room(slot, need_bytes)) {
+                    SLT_WRN(slot, "failed to make room in device checkpoint limit (%d MiB), keeping context checkpoint in host memory\n",
+                            params_base.cache_ckpt_device_mib);
+                    ckpt_on_device = false;
+                }
+            }
+        }
+
+        const llama_state_seq_flags ckpt_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
+            (ckpt_on_device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+
+        cur.update_tgt(ctx_tgt, slot.id, ckpt_flags);
+        cur.update_dft(ctx_dft, slot.id, ckpt_flags);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -5265,6 +5497,7 @@ void server_context::start_loop() {
 }
 
 void server_context::terminate() {
+    impl->ckpt_evict_stop_thread();
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
 }
