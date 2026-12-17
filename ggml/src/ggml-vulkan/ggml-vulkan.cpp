@@ -7309,6 +7309,19 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
         }
     }
 
+    // Skinny outputs with a partial N tile can fill only ~one wave on RDNA1 (no
+    // coopmat/large tile): split K once so all CUs have work to hide latency
+    // without re-reading the weight matrix across more N tiles.
+    if (split_k == 1 && !narrow_n && k >= 4096 && n >= 256 &&
+        m > pipeline->wg_denoms[0] && m % pipeline->wg_denoms[0] != 0 &&
+        ctx->device->shader_core_count != 0) {
+        const uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
+        const uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
+        if (m_tiles * n_tiles <= ctx->device->shader_core_count) {
+            split_k = 2;
+        }
+    }
+
     // Each split starts on a 256-value boundary; keep the last split nonempty.
     while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(uint64_t(k), split_k), 256) * (split_k - 1) >= k) {
         --split_k;
