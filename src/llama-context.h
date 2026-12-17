@@ -40,7 +40,19 @@ struct llama_memory_buffer {
     std::vector<ggml_tensor *> cpy;
 };
 
-using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
+// one chunk of the serialized sequence-state stream: metadata bytes or a
+// device tensor. chunks are kept in the order the state writer emitted them,
+// so the host layout can be reconstructed later without the live context.
+struct llama_memory_chunk {
+    bool is_meta = false;
+    size_t offset = 0; // offset in the metadata buffer for metadata chunks
+    size_t size = 0;
+    ggml_tensor * tensor = nullptr; // copied tensor for device chunks
+};
+
+struct llama_memory_buffers : std::map<ggml_backend_buffer_type_t, llama_memory_buffer> {
+    std::vector<llama_memory_chunk> chunks;
+};
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -181,6 +193,10 @@ struct llama_context {
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+
+    bool state_seq_device_supported(llama_seq_id seq_id, llama_state_seq_flags flags);
+    size_t state_seq_get_data_device(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, void ** device);
+    size_t state_seq_set_data_device(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, const void * device);
 
     bool state_load_file(
             const char * filepath,
