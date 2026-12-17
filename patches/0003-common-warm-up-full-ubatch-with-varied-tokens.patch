@@ -1,4 +1,4 @@
-From 05a27ed78902cad456ad77a0b043f15c531b3510 Mon Sep 17 00:00:00 2001
+From 1c9e05cf62e24c6921f01597e2b558a5f92eba58 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
 Subject: [PATCH 3/5] common : warm up full ubatch with diverse tokens
@@ -14,10 +14,10 @@ Assisted-by: pi
  1 file changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index d04911c..153c2c0 100644
+index a21887419..1b7c35a8a 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -1543,7 +1543,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -2002,7 +2002,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
              tmp.push_back(decoder_start_token_id);
          }
          if (llama_model_has_decoder(model)) {

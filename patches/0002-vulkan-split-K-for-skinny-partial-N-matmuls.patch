@@ -1,4 +1,4 @@
-From b4d4567788ac499a8e8bbc26fe01a1b84186214f Mon Sep 17 00:00:00 2001
+From 535536cd1ea0d8dfe6b176d89612c27dce3c453c Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
 Subject: [PATCH 2/5] vulkan : split K for skinny partial-N matmuls
@@ -14,7 +14,7 @@ Assisted-by: pi
  1 file changed, 13 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 494a125..5d2ee1f 100644
+index 494a12532..5d2ee1f47 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -7309,6 +7309,19 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,

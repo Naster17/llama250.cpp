@@ -1,4 +1,4 @@
-From edcaf57f0505279bb5db9e00e29e2a369a7b5e5e Mon Sep 17 00:00:00 2001
+From 48d3b708b116ed43b3de02e258a8d86360335fa0 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
 Subject: [PATCH 5/5] server : keep prompt checkpoints in device buffers with
@@ -23,10 +23,10 @@ Assisted-by: pi
  4 files changed, 263 insertions(+), 4 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba9105..b66b364 100644
+index aace5054f..7f0c4f83f 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1712,6 +1712,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1716,6 +1716,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_ram_explicit = true;
          }
      ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -57,10 +57,10 @@ index fba9105..b66b364 100644
          {"-cdisk", "--cache-disk"}, "PATH",
          "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
 diff --git a/common/common.h b/common/common.h
-index 7212f4a..3faf5a8 100644
+index a56fe4ae5..42b5802ed 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -671,6 +671,8 @@ struct common_params {
+@@ -686,6 +686,8 @@ struct common_params {
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
@@ -70,7 +70,7 @@ index 7212f4a..3faf5a8 100644
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index b183e84..c3d1e65 100644
+index 224986edb..62787391c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,9 +26,12 @@
@@ -109,7 +109,7 @@ index b183e84..c3d1e65 100644
          flush_prompt_cache();
  
          spec.reset();
-@@ -1695,6 +1707,14 @@ private:
+@@ -1697,6 +1709,14 @@ private:
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -124,7 +124,7 @@ index b183e84..c3d1e65 100644
          } else {
              SRV_TRC("%s", "context checkpoints disabled\n");
          }
-@@ -1707,6 +1727,8 @@ private:
+@@ -1709,6 +1729,8 @@ private:
          // propagate new defaults back to caller
          params = params_base;
  
@@ -133,7 +133,7 @@ index b183e84..c3d1e65 100644
          if (!is_resume) {
              return init();
          }
-@@ -2766,6 +2788,182 @@ private:
+@@ -2768,6 +2790,182 @@ private:
          return true;
      }
  
@@ -316,7 +316,7 @@ index b183e84..c3d1e65 100644
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -2831,8 +3029,42 @@ private:
+@@ -2833,8 +3031,42 @@ private:
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -361,7 +361,7 @@ index b183e84..c3d1e65 100644
          // stash the draft's speculative state with the checkpoint
          common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
  
-@@ -5263,6 +5495,7 @@ void server_context::start_loop() {
+@@ -5265,6 +5497,7 @@ void server_context::start_loop() {
  }
  
  void server_context::terminate() {
@@ -370,7 +370,7 @@ index b183e84..c3d1e65 100644
      impl->queue_results.terminate();
  }
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index ce379e0..4a32ad7 100644
+index ce379e06c..4a32ad7f0 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -24,8 +24,9 @@ struct server_prompt_reuse {

@@ -2,7 +2,7 @@
 
 Patches applied on top of upstream llama.cpp
 
-- Upstream base: `ggml-org/llama.cpp` commit `26c4f74c721af944961d61e71f27a9ad41021027`
+- Upstream base: `ggml-org/llama.cpp` commit `ce045362e1b7d8ee0302c3f39da47a4e481c9e09`
 - Format: `git format-patch` files with English commit messages and unified diffs
 - Apply to a clean upstream checkout in numeric order:
 
