@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <thread>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -3895,10 +3896,29 @@ private:
 
 class llama_io_write_device : public llama_io_write_i {
 public:
-    llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
+    llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), base_ptr(p), buf_size(len), mbufs(mbufs)  {
     }
 
     ~llama_io_write_device() {
+        finish();
+    }
+
+    bool success() const {
+        return ok;
+    }
+
+    void cancel() {
+        finished = true;
+        ok = false;
+        chunks.clear();
+    }
+
+    void finish() {
+        if (finished) {
+            return;
+        }
+        finished = true;
+
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
@@ -3964,6 +3984,11 @@ public:
                     mbuf_cur = std::move(mbuf);
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
+                    if (!mbuf_cur.buf) {
+                        LLAMA_LOG_ERROR("%s: failed to allocate '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                        ok = false;
+                        continue;
+                    }
 
                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
                 } else {
@@ -3989,21 +4014,73 @@ public:
             std::vector<ggml_tensor *> dsts(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
             ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
         }
+
+        if (!ok) {
+            mbufs.chunks.clear();
+            return;
+        }
+
+        // map each recorded tensor write to the copied device tensor that now
+        // holds its bytes; the order inside each buffer matches winfos order
+        std::vector<ggml_tensor *> cpy_by_winfo(winfos.size(), nullptr);
+        std::map<ggml_backend_buffer_type_t, size_t> cpy_idx;
+        for (size_t i = 0; i < winfos.size(); ++i) {
+            auto * buft = ggml_backend_buffer_get_type(winfos[i].tensor->buffer);
+            const auto it = mbufs.find(buft);
+            if (it == mbufs.end()) {
+                continue;
+            }
+            const size_t idx = cpy_idx[buft]++;
+            if (idx < it->second.cpy.size()) {
+                cpy_by_winfo[i] = it->second.cpy[idx];
+            } else {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            mbufs.chunks.clear();
+            return;
+        }
+
+        mbufs.chunks.clear();
+        mbufs.chunks.reserve(chunks.size());
+        for (const auto & chunk : chunks) {
+            llama_memory_chunk c;
+            c.is_meta = chunk.is_meta;
+            c.offset  = chunk.offset;
+            c.size    = chunk.size;
+            if (!c.is_meta) {
+                if (chunk.winfo_idx >= cpy_by_winfo.size() || cpy_by_winfo[chunk.winfo_idx] == nullptr) {
+                    mbufs.chunks.clear();
+                    ok = false;
+                    return;
+                }
+                c.tensor = cpy_by_winfo[chunk.winfo_idx];
+            }
+            mbufs.chunks.push_back(c);
+        }
     }
 
     void write(const void * src, size_t size) override {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
+        const size_t offset = (size_t) (ptr - base_ptr);
         memcpy(ptr, src, size);
         ptr += size;
         size_written += size;
         buf_size -= size;
+        if (size > 0) {
+            chunks.push_back({/*is_meta =*/ true, /*offset =*/ offset, /*size =*/ size, /*winfo_idx =*/ 0});
+        }
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         // save the write for later during destruction
         winfos.push_back({tensor, ptr, size, offset});
+        if (size > 0) {
+            chunks.push_back({/*is_meta =*/ false, /*offset =*/ 0, /*size =*/ size, /*winfo_idx =*/ winfos.size() - 1});
+        }
     }
 
     size_t n_bytes() override {
@@ -4012,6 +4089,7 @@ public:
 
 private:
     uint8_t * ptr;
+    const uint8_t * base_ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
 
@@ -4023,7 +4101,37 @@ private:
     };
     std::vector<write_info> winfos;
 
+    struct raw_chunk {
+        bool is_meta;
+        size_t offset; // offset in the metadata buffer for metadata chunks
+        size_t size;
+        size_t winfo_idx; // index into winfos for tensor chunks
+    };
+    std::vector<raw_chunk> chunks;
+
     llama_memory_buffers & mbufs;
+    bool finished = false;
+    bool ok = true;
+};
+
+class llama_io_write_device_check : public llama_io_write_i {
+public:
+    void write(const void * /* src */, size_t size) override {
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t /* offset */, size_t /* size */) override {
+        tensors.push_back(tensor);
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+    std::vector<ggml_tensor *> tensors;
+
+private:
+    size_t size_written = 0;
 };
 
 class llama_io_read_device : public llama_io_read_i {
@@ -4311,6 +4419,113 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
+        return 0;
+    }
+}
+
+bool llama_context::state_seq_device_supported(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    try {
+        llama_io_write_device_check io;
+        state_seq_write_data(io, seq_id, flags);
+
+        if (io.tensors.empty()) {
+            return false;
+        }
+
+        for (const ggml_tensor * tensor : io.tensors) {
+            if (tensor == nullptr) {
+                return false;
+            }
+
+            const ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+            if (buffer == nullptr) {
+                return false;
+            }
+
+            const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
+            if (buft == nullptr) {
+                return false;
+            }
+
+            // Host buffers are better kept in host memory, and the meta
+            // backend does not support the device tensor copy path used for
+            // snapshots (its buffer has no simple underlying device).
+            if (ggml_backend_buft_is_host(buft)) {
+                return false;
+            }
+
+            const char * name = ggml_backend_buft_name(buft);
+            if (name == nullptr || strncmp(name, "Meta(", 5) == 0) {
+                return false;
+            }
+        }
+
+        return true;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_DEBUG("%s: device state not supported: %s\n", __func__, err.what());
+        return false;
+    }
+}
+
+size_t llama_context::state_seq_get_data_device(
+        llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, void ** device) {
+    if (device == nullptr) {
+        return 0;
+    }
+
+    std::unique_ptr<llama_memory_buffers> tmp;
+    llama_memory_buffers * mbufs = (llama_memory_buffers *) *device;
+    if (mbufs == nullptr) {
+        tmp = std::make_unique<llama_memory_buffers>();
+        mbufs = tmp.get();
+    }
+
+    llama_io_write_device io(dst, size, *mbufs);
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        const size_t n = state_seq_write_data(io, seq_id, flags);
+        io.finish();
+
+        if (!io.success() || n != size) {
+            return 0;
+        }
+
+        if (tmp) {
+            *device = tmp.release();
+        }
+        return n;
+    } catch (const std::exception & err) {
+        io.cancel();
+        LLAMA_LOG_ERROR("%s: error saving device state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_set_data_device(
+        llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, const void * device) {
+    if (device == nullptr || src == nullptr || size < sizeof(uint32_t) + sizeof(llama_seq_id)) {
+        return 0;
+    }
+
+    const auto * mbufs = (const llama_memory_buffers *) device;
+
+    llama_io_read_device io(src, size, *mbufs);
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        return state_seq_read_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        io.discard();
+        LLAMA_LOG_ERROR("%s: error loading device state: %s\n", __func__, err.what());
         return 0;
     }
 }
@@ -5467,6 +5682,83 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+int llama_state_seq_device_supported(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    return ctx->state_seq_device_supported(seq_id, flags) ? 1 : 0;
+}
+
+size_t llama_state_seq_get_data_device(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, void ** device) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data_device(seq_id, dst, size, flags, device);
+}
+
+size_t llama_state_seq_set_data_device(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, const void * device) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+
+    return ctx->state_seq_set_data_device(seq_id, src, size, flags, device);
+}
+
+size_t llama_state_seq_device_to_host(const void * device, const uint8_t * meta, size_t meta_size, uint8_t * dst, size_t size) {
+    if (device == nullptr || dst == nullptr || size == 0) {
+        return 0;
+    }
+
+    const auto * mbufs = (const llama_memory_buffers *) device;
+    if (mbufs->chunks.empty()) {
+        return 0;
+    }
+
+    size_t pos = 0;
+    for (const auto & chunk : mbufs->chunks) {
+        if (chunk.size > size - pos) {
+            return 0;
+        }
+        if (chunk.is_meta) {
+            if (chunk.size > 0) {
+                if (meta == nullptr || chunk.offset > meta_size || chunk.size > meta_size - chunk.offset) {
+                    return 0;
+                }
+                memcpy(dst + pos, meta + chunk.offset, chunk.size);
+            }
+        } else {
+            if (chunk.tensor == nullptr) {
+                return 0;
+            }
+            // copy in small slices so a background eviction does not monopolize
+            // the RPC dispatcher (and the server thread) for a whole tensor
+            constexpr size_t slice_size = 1024 * 1024;
+            size_t copied = 0;
+            while (copied < chunk.size) {
+                const size_t n = std::min(slice_size, chunk.size - copied);
+                ggml_backend_tensor_get(chunk.tensor, dst + pos + copied, copied, n);
+                copied += n;
+                if (copied < chunk.size) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+        pos += chunk.size;
+    }
+
+    return pos == size ? size : 0;
+}
+
+void llama_state_seq_device_free(void * device) {
+    delete (llama_memory_buffers *) device;
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

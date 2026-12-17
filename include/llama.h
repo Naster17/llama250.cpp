@@ -967,6 +967,54 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Independent on-device sequence-state snapshots.
+    //
+    // Unlike LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, which keeps a single snapshot per
+    // seq_id, these APIs let the caller own any number of snapshots (the
+    // `device` handle is allocated by get_data_device and freed with
+    // device_free). The metadata written to/read from dst/src has the same
+    // format as a normal state, except that the tensor payload is kept in
+    // device memory. This makes it possible to keep multiple prompt
+    // checkpoints without overwriting each other.
+    //
+    // device_supported() reports whether the current state consists only of
+    // tensors that can be snapshotted this way (it rejects host-only and meta
+    // buffers, for which the regular host path should be used).
+    LLAMA_API int llama_state_seq_device_supported(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_get_data_device(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+                          void ** device);
+
+    LLAMA_API size_t llama_state_seq_set_data_device(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags,
+                     const void * device);
+
+    // Copies the tensor payload of an independent on-device snapshot back to
+    // the regular host sequence-state layout (metadata and tensor bytes in the
+    // same order as llama_state_seq_get_data_ext). `meta`/`meta_size` is the
+    // metadata buffer filled by llama_state_seq_get_data_device; `size` must
+    // equal the full host state size. Returns `size` on success, 0 on failure.
+    LLAMA_API size_t llama_state_seq_device_to_host(
+                     const void * device,
+               const uint8_t * meta,
+                      size_t   meta_size,
+                      uint8_t * dst,
+                      size_t   size);
+
+    LLAMA_API void llama_state_seq_device_free(void * device);
+
     //
     // Decoding
     //
