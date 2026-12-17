@@ -2002,7 +2002,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             tmp.push_back(decoder_start_token_id);
         }
         if (llama_model_has_decoder(model)) {
-            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
+            // Warm up a full physical ubatch, not just 1-2 tokens: prefill shapes
+            // compile the prefill pipelines and fault in the weights they touch.
+            // Use varied tokens instead of repeating one (often EOS): PLE/ngram
+            // lookups would otherwise warm a single row and reset every window.
+            size_t n_warm = (size_t) std::max(1, std::min(params.n_ubatch, params.n_batch));
+            n_warm = std::min(n_warm, (size_t) llama_n_ctx(lctx));
+            const llama_token first = bos != LLAMA_TOKEN_NULL ? bos : 0;
+            tmp.assign(1, first);
+            const int32_t n_vocab = std::max(1, llama_vocab_n_tokens(vocab));
+            while (tmp.size() < n_warm) {
+                const uint32_t i = (uint32_t) tmp.size();
+                llama_token t = (llama_token) ((i * 2654435761u + 12345u) % (uint32_t) n_vocab);
+                if (t == eos || t == first) {
+                    t = (llama_token) ((t + 1) % n_vocab);
+                }
+                tmp.push_back(t);
+            }
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
