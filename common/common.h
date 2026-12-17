@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 #include <new>
 
 #if defined(__APPLE__)
@@ -1402,14 +1404,35 @@ struct common_prompt_checkpoint {
     common_state_data data_tgt;
     common_state_data data_dft;
 
+    // optional device-resident payloads; when set, data_tgt/data_dft only hold
+    // the metadata and the tensor bytes live in these snapshots
+    std::shared_ptr<void> data_tgt_dev;
+    std::shared_ptr<void> data_dft_dev;
+    size_t data_tgt_dev_size = 0;
+    size_t data_dft_dev_size = 0;
+    uint64_t device_order = 0; // creation order of the device snapshot, 0 = host
+
+    // shared_ptr keeps the checkpoint copyable/movable while serializing
+    // concurrent access from the server thread and the eviction thread
+    mutable std::shared_ptr<std::mutex> state_mutex = std::make_shared<std::mutex>();
+    mutable std::shared_ptr<std::mutex> device_mutex = std::make_shared<std::mutex>();
+
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
 
     size_t size() const;
+    size_t device_size() const;
+    bool has_device() const;
+    uint64_t get_device_order() const;
+    int64_t get_n_tokens() const;
 
     bool empty() const;
     void clear();
+
+    // copy device-resident tensor payloads to regular host memory and free the
+    // device buffers; returns false if any payload could not be materialized
+    bool to_host();
 
     void update_pos(
             int64_t n_tokens,
