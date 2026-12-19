@@ -1,4 +1,4 @@
-From a3df729266da47f072fade5d65116d157dedc987 Mon Sep 17 00:00:00 2001
+From 7e577348d41d2df8bba7013ff40dbb86ac4f567e Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
 Subject: [PATCH 1/5] rpc : fix async graph lifetime and internal op
