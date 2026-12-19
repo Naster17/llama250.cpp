@@ -1,0 +1,698 @@
+# FLOW.md — working memory, findings and ranked plan for llama250.cpp
+
+Last updated: 2026-12-19
+Repository: `/home/nik/Documents/llama250.cpp` (`Naster17/llama250.cpp`, remote `fork`)
+Current tested commit: `83f646bb3` (`docs : export dequant-cache RDNA1 guard and RPC graph-cache age patches`;
+this FLOW.md is added in a docs-only commit on top — check `git log --oneline -1` for the exact
+current docs HEAD)
+Upstream base in `patches/README.md`: `8f3abefc738d5bd2a69160ec861281716094ece5`
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both at `83f646bb3`
+
+This file is the persistent work log / memory for the BC-250 llama.cpp work. Keep it in English
+(repository artifact rule). Append new findings and measurements under "Session log"; do not erase
+older entries unless they are proven wrong, in which case correct them explicitly.
+
+---
+
+## 1. Mission and hard constraints
+
+Goal: get the best real prompt-processing (pp) and token-generation (tg) performance out of two
+AMD BC-250 boards (`gfx1013`, RDNA1-class APU) running llama.cpp with Vulkan + RPC, without quality
+or stability regressions.
+
+Primary workloads:
+
+1. **Qwen4-35B-A3B** (`qwen4exp`, MoE, 256 experts / top-8) at **300k-400k context**, Q8_0 K/V,
+   Q8_0 PLE on CPU, MTP/speculative decoding, two slots (`-np 2`).
+2. **Muse-Glimmer-1.5-30B** (`muse-glimmer`, dense 30B, 52 layers, 2 KV heads, SWA 2048 every 4th
+   layer, 13 global / 39 SWA layers) with **DFlash-2** draft, 256k context, two slots.
+3. General MoE/dense model benchmarks on the same two boards.
+
+Hard rules:
+
+- User speaks Russian, informal, wants concrete measurements, no hand-waving.
+- **Context requirement: at least 300k, ideally 400k tokens.**
+- **Do not reduce PLE precision for memory reasons.** PLE is lazy-mmap and evictable; Q8_0 PLE is
+  already speed-neutral / better quality.
+- **No quality or stability regressions.** Anything that produces garbage at 64k is rejected,
+  even if fast.
+- All repository artifacts (commits, README, patch names, this file) are in **English**.
+- Apply identical source/builds on both hosts. If RPC protocol/code changed, both sides must be
+  rebuilt. Only binaries from `~/llama250.cpp/build/bin/` may be run, including
+  `ggml-rpc-server`.
+- Remote `~/llama.cpp` is vanilla upstream and must stay untouched. All work and builds live in
+  `~/llama250.cpp`.
+- Perf patches must be verified before commit: `test-backend-ops`, clean `git am` replay, and/or
+  actual A/B measurement on the boards.
+- Never trust old documentation blindly. Some old branches had 36 patches and env knobs
+  (`GGML_VK_BC250_*`, `GGML_VK_HOST_MALLOC_CACHED`, `GGML_VK_FA_QUANT_STAGING`) that are **not**
+  present in the current lean 11-patch fork.
+- **Retracted:** the old Mesa/bc250-mesa integer-dot patch. gfx1013 dot opcodes (`v_dot2/4/8`)
+  write zero or execute SI-era legacy min; enabling int dot makes garbage. Stock Mesa has
+  `int dot: 0` and is correct. Do not re-enable or vendor it.
+
+---
+
+## 2. Current repository and host state
+
+### Git
+
+- Local repo: `/home/nik/Documents/llama250.cpp`
+- Remotes:
+  - `fork` = `https://github.com/Naster17/llama250.cpp.git`
+  - `upstream` = `https://github.com/ggml-org/llama.cpp`
+- `master` = `83f646bb3`, pushed to `fork/master` on 2026-12-19.
+- Recent commits:
+  - `83f646bb3` docs : export dequant-cache RDNA1 guard and RPC graph-cache age patches
+  - `3a3fa4c98` rpc : age out cached server graphs to bound worker memory
+  - `06914f828` vulkan : skip whole-cache dequantization in scalar FA on AMD RDNA1
+  - `f8c0a5fc5` docs : export BC-250 scalar FA shmem staging patch
+  - `21a0aa4c3` vulkan : enable scalar FA shmem staging on AMD RDNA UMA
+  - `6c3d1c4fd` merge: sync upstream llama.cpp 8f3abefc7 and preserve BC-250 patch series
+- Worktrees: `/home/nik/Documents/llama250.cpp` main; `/tmp/l250-upstream`,
+  `/tmp/llama250-cachetest`, `/tmp/opencode/llama-verify`, `/tmp/opencode/llama-verify-p0p1`
+  (temporary verification worktrees; prunable).
+- Branches: `master`; old `pr-35154`, `pr-35154-swa-cache`, `sparse-full-attn`,
+  `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
+- Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
+  Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
+- Hosts `.104` and `.105` are at `83f646bb3`.
+- `llama-server` / `ggml-rpc-server` binaries on both hosts were built from `3a3fa4c98` (same
+  code as `83f646bb3`; only `patches/` docs differ); `test-rpc-multi-server` was rebuilt after
+  the age-eviction test was added. No `llama-server` / `ggml-rpc-server` processes are currently
+  running on either host.
+
+### Hosts
+
+- `.104` hostname `bc250` — main node / `llama-server`; 16 GB unified (14.9 GiB visible), Alpine
+  Linux 3.24 (musl), BusyBox userland, zsh default shell, Mesa 26.1.6 / RADV, Vulkan 1.4.347.
+- `.105` hostname `bc500` — RPC worker / `ggml-rpc-server` (`:50052`; a spare often on `:50053`);
+  same OS/GPU/Mesa.
+- Hardware facts: AMD BC-250, `gfx1013` (RDNA1-class / Oberon), 40 CU (`cu_mask=0x3ff` unlocked),
+  16 Zen2 threads (8 cores / 16 threads after core unlock), ~14.9 GiB unified memory, fp16 yes,
+  bf16 no, int dot no, matrix cores none, rebar 1, max memory allocation ~`0xfffffffc`,
+  shared memory 65536 B, warp/wave size 32. ~357 GB/s memory, ridge ~10 FLOP/byte. No coopmat,
+  no WMMA, no accelerated int8 dot. Packed FP16 / mixed FMA / INT24 are the useful paths.
+- GPU clocks/governor on `bc250`: governor does not see GPU load (`load 0.00 status -5`) and clocks
+  can drop; forcing `min=2000` took measured compute from 6200 to 10912 GFLOPS. SMU-OC venv fix:
+  Python 3.14 -> 3.12 symlink; `busy-flag` + `min=2000`; r3 persistent and
+  `/usr/local/bin/bc250-r3-gpu-ready.py` + init.d service. CPU boost on `.105` was measured
+  1396 vs 3194 MHz and may not hold; check per board. Do not interpolate clocks/voltages.
+- `/etc/drirc` on both hosts contains `radv_enable_unified_heap_on_apu value="false"`.
+  HOST_CACHED memory types are present (3 types). This fixes the old uncached logits readback.
+- Do not enable `LLAMA_ARG_OVERRIDE_TENSOR` for Qwen4/Muse; it is only relevant to tied Gemma 4
+  embeddings (issue #32743).
+- Network between boards is 1 GbE in current setup. A 2.5GbE USB NIC (~$15-20) is the best
+  hardware-per-dollar RPC upgrade; 4claps cluster uses a dedicated 2.5GbE link.
+
+### Remote operations gotchas
+
+- Remote zsh has NOMATCH: `ls /tmp/*.log` can fail the whole command if no match. Avoid globs or
+  use `ls ... 2>/dev/null || true`.
+- Broad `pkill -f "ggml-rpc-server..."` over ssh can match and kill the ssh shell itself (exit
+  255). Kill by PID, or use precise `kill` and `ps -ef | grep ... | grep -v grep`.
+- BusyBox `ps` has no `-C`, no `-p`, no `-o ... -p`; use `ps -ef`.
+- `stat -c "%n %y"` works; GNU `ls --time-style` does not.
+- No gdb/lldb/strace/valgrind/journalctl; no passwordless sudo.
+- `kill $(pgrep -f ...)` may return 255 over ssh; chain robustly.
+- After rebuilding, `stat build/bin/llama-server` may transiently fail mid-build.
+- Do not leave test servers running; user may run their own server on `.104:8080`.
+
+---
+
+## 3. Repository layout and exported patches
+
+Current fork is fresh upstream `8f3abefc7` + applied patches + exported `patches/0001..0011`.
+`patches/README.md` is the source of truth. Apply patches to a clean checkout with:
+
+```sh
+git am /path/to/llama250.cpp/patches/00*.patch
+```
+
+(Old docs said `000*.patch`; that misses 0010+. Corrected to `00*.patch`.)
+
+| Patch | Files | Purpose / measured effect |
+|---|---|---|
+| `0001-rpc-fix-async-graph-lifetime-and-internal-op.patch` | `ggml-rpc.cpp` | Fixes RPC tensor-split UAF crash; keeps cached/uncached graph metadata and pairwise allreduce contexts alive until backend sync. Also serializes internal op ids (`ggml_internal_top_k_rows`). Verified crashing before, clean after. |
+| `0002-vulkan-split-K-for-skinny-partial-N-matmuls.patch` | `ggml-vulkan.cpp` | Split-K once for skinny partial-N matmuls when tile count does not cover shader cores on RDNA1/non-coopmat. Measured `m=260 n=512 k=8192`: 645 -> 420 us (-35%). |
+| `0003-common-warm-up-full-ubatch-with-varied-tokens.patch` | `common/common.cpp` | Warm up a full physical ubatch with varied tokens instead of one repeated token. First request pp 515 -> 684 t/s (+33%) by compiling pipelines/touching all MoE experts/PLE rows. |
+| `0004-llama-independent-device-sequence-state-snapshots.patch` | `llama.h`, `llama-context.*`, `common.*` | Independent per-sequence device state snapshots, ordered metadata/tensor chunk storage, D2H materialization, thread-safe checkpoint payload helpers. |
+| `0005-server-device-prompt-checkpoints-async-eviction.patch` | `arg.cpp`, `common.*`, `server-context.cpp`, `server-slot-sched.h` | Adds `--cache-ckpt-device`, `-cvram`; keeps prompt checkpoints in Vulkan/RPC device memory up to total budget; oldest checkpoints evicted to host by background thread in 1 MiB slices. 73 MiB checkpoint ~37 ms vs ~0.7 s. |
+| `0006/0007/0008` SWA cache patches | KV cache/model/server files | Upstream PR #35154: `--cache-type-k-swa` / `--cache-type-v-swa`; SWA-aware cache types; DeepSeek V4.1 support; tests/docs. |
+| `0009-vulkan-enable-scalar-FA-shmem-staging-on-AMD-RDNA-UMA.patch` | `ggml-vulkan.cpp` | Scalar FA K/V shmem staging on AMD RDNA **UMA** (`device->uma`), based on PR #28507/issue #25207. PR reference: +12.3% / +33.7% / +50.0% pp on gemma-4-26B-A4B at d0/d4096/d8192 on BC-250. Gate narrowed to UMA because broad PR crashed discrete RDNA2 in test-backend-ops. Verified `hsk=256` 261/261. |
+| `0010-vulkan-skip-dequant-cache-on-AMD-RDNA1.patch` | `ggml-vulkan.cpp` | Skip `dequant_cache` whole-cache F16 conversion on `AMD_RDNA1` scalar FA. Fixes issue #34753: Qwen4 pp +4.1% / +7.3% / +9.4% at 16k/64k/128k, tg 128k +2.5%, +~300 MiB available RAM. |
+| `0011-rpc-age-out-cached-server-graphs.patch` | `ggml-rpc.h`, `ggml-rpc.cpp`, `tests/test-rpc-multi-server.cpp` | Fixes server-side graph-cache RSS growth (issue #34917). Per-device graph command seq + `last_used` on **both** client and server; `GRAPH_CACHE_MAX_AGE = 1024` commands; `GRAPH_RETIRE_MAX = 64` retired graphs kept alive until sync; oldest-first eviction at `GRAPH_CACHE_MAX = 1024`. RPC minor version bumped to 1 with exact minor check so mixed binaries fail explicitly. |
+
+Important: `0010` and `0011` are already committed and pushed. `0011` changes the RPC protocol
+minor version: an old `ggml-rpc-server` against a new client (or vice versa) must not be mixed.
+Both hosts have the rebuilt binaries.
+
+Verification workflow used for patches:
+
+```sh
+# clean replay in a temporary worktree
+cd /home/nik/Documents/llama250.cpp
+git worktree add --detach /tmp/opencode/llama-verify-p0p1 8f3abefc738d5bd2a69160ec861281716094ece5
+cd /tmp/opencode/llama-verify-p0p1
+git am /home/nik/Documents/llama250.cpp/patches/00*.patch
+diff -qr --exclude=.git --exclude=build --exclude=patches . /home/nik/Documents/llama250.cpp
+```
+
+For applying to hosts, use bundle:
+
+```sh
+cd /home/nik/Documents/llama250.cpp
+git bundle create /tmp/opencode/llama250.bundle <old-head>..master
+scp /tmp/opencode/llama250.bundle nik@192.168.1.104:/tmp/
+scp /tmp/opencode/llama250.bundle nik@192.168.1.105:/tmp/
+for h in 192.168.1.104 192.168.1.105; do
+  ssh nik@$h 'cd ~/llama250.cpp && git fetch /tmp/llama250.bundle master && git reset --hard FETCH_HEAD'
+done
+# then rebuild both:
+ssh nik@192.168.1.104 'cd ~/llama250.cpp && cmake --build build -j8'
+ssh nik@192.168.1.105 'cd ~/llama250.cpp && cmake --build build -j8'
+```
+
+Build dependencies on Alpine: `cmake ninja gcc g++ vulkan-headers spirv-headers glslang-dev
+libdrm-dev wayland-dev python3 mako`; config has Vulkan + RPC, Release.
+
+---
+
+## 4. Models, architecture facts and workload settings
+
+### Qwen4-35B-A3B (`qwen4exp`)
+
+- 41 layers, 256 experts / 8 used, `embedding_length=2048`, PLE 128, heads 16 / KV 2,
+  key/value length 256, indexer 4 heads/top_k 2048, `hyper_connection.count=4 / low_rank=256`,
+  `nextn_predict_layers=1` (MTP).
+- PLE `GET_ROWS` on host was measured at ~83.6 ms/block in the old 400k profile; PLE must stay on
+  CPU. Q8_0 PLE is speed-neutral and better quality.
+- QSA: `build_qsa_sel` `src/models/qwen4exp.cpp:986`; `sel_group` :845;
+  `n_sel_rows = n_group*GGML_PAD(n_sel,256)`; `build_attn_mha(q,k,v,sel,sel_rows,...)` :1267.
+  `sel_group=1` is **broken** (garbage at 64k) and stays 8.
+- QSA `get_rows` shapes are many short rows (e.g. f16 8256 x 128) — candidate for the `get_rows`
+  short-row Vulkan optimization (#34419).
+- HC matmul shape `m = 256 + 4 = 260`, `k = 8192`, `n = tokens` — split-K patch 0002 targets
+  this shape.
+- Current model files on `.104` (not a directory; split GGUF files):
+  - `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` 14.6 G
+  - `Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf` 18.6 G
+  - `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` 14.5 G
+  - `Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf` 15.5 G
+  - `Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf` 19.5 G
+  - also `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`, `Ripple-65B-Preview-AD-IQ3_XXS.gguf`,
+    `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf`, `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`,
+    `Qwen3.8-27B-UD-Q4_K_XL.gguf`, `Qwen3-VL-8B-Instruct-Q8_0.gguf`,
+    `embeddinggemma-2-Q8_0.gguf`, dirs `dflash/`, `lora/`, `mmproj/`.
+- There is **no** `~/models/Qwen4-35B-A3B-GSQ-RCO/` directory; only split files.
+- Qwen4 recommended production bench flags at long context: `-ts 600,400` (RPC split),
+  `-ub 512`, `-ctk q8_0 -ctv q8_0`, `-fa on`, `-np 2`, `-kvu`, `-ctxcp 8`,
+  `--cache-ckpt-device -cvram 1536` recommended for 400k, `-cms 8192`, `-cram` capped lower
+  (see memory hygiene), MTP `--spec-draft-n-max 3` (user preference; 5 also tested).
+- Qwen4 MTP with `n_max 3` keeps verify batch <= 4-6, below the Vulkan 8-token cliff. If ever
+  using DFlash/n_max > 7 on Qwen4, revisit dense/MoE batch 9-20 cliff and density gate.
+
+### Muse-Glimmer-1.5-30B (`muse-glimmer`)
+
+- Dense 30B, 52 layers, embd 6656, FFN 19968, 32 heads / 2 KV heads, head k/v 128,
+  context_length 1048576, rope base 500000, final logit softcapping 20.0, logit_scale 0.196,
+  vocab 202048, 731 tensors, 14.6 GiB GGUF. SWA 2048 standard every 4th layer (13 global /
+  39 SWA). Per-layer `blk.N` 259.70 MiB; `token_embd` = `output` 721.42 MiB.
+- **Official sampling: `temperature=1.0`, `top_p=0.95`, `top_k=64`, `min_p=0.0`** — do not
+  change for official quality.
+- Draft model `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (2.8 GiB): `block_size=16`,
+  `mask_token_id=201818`, `n_extract=5`, 6 layers (4 repeating), per-layer 495.78 MiB,
+  `fc` 224.45 MiB, selectors 52.41 MiB each. Official draft quants: BF16, Q8_0, Q4_0;
+  Q4_K_M is not official. User moved to Q8_0 draft; good.
+- DFlash source: `src/models/dflash2.cpp`; driver `common_speculative_impl_draft_dflash` in
+  `common/speculative.cpp:985`. `LLAMA_DFLASH_DEV=0` forces host copies for DFlash target
+  features (`use_dev_features` at `common/speculative.cpp:1151`, log at :1165).
+- With `-ts 530,470` + Q8 draft: pp 145.9 / tg 27.2; no-spec 170.2 pp / 27.2 tg;
+  single-node all-53-GPU no draft 181.0 pp; layer0 on CPU gives 37.0 pp (bad placement).
+  Recommended: **`-ts 470,530 -devd Vulkan0` + `LLAMA_DFLASH_DEV=0` -> 163.8 pp / 32.6 tg**
+  (vs baseline 145.9 / 27.2). Current last user launch used `-ts 550,450`; switch if still so.
+- Auto-fit pitfall: auto-fit cannot measure the draft model and may leave layer 0 on CPU
+  (`CPU_Mapped = 981.12 MiB`, pp 37.0) instead of healthy `721.42 MiB`, offloaded 53/53 layers.
+  Keep `-fit off` and verify logs.
+- Muse reasoning: default `reasoning_effort` is `xhigh` -> template emits `Reasoning strength: 512`.
+  Levels: `low` -> 8, `medium` -> 32, `high` -> 256, `xhigh` -> 512. `minimal`/`max` return
+  HTTP 400. `none`/`off` are not forwarded to template and fall back to default 512 (cannot
+  disable reasoning without PR #35191). For tasks not needing deep reasoning, low/medium cuts
+  generated reasoning tokens (fewer tokens -> lower wall time; not a kernel speedup).
+- Reasoning-phase low tg (7.1-7.4 t/s) after removing `--spec-draft-p-min`: DFlash2 always
+  drafts the full block (up to `n_max 15`); reasoning acceptance is low, so target verifies
+  ~16 tokens and gains little. Mitigations: restore `--spec-draft-p-min 0.5` (try 0.4/0.5/0.6)
+  and/or `--spec-draft-n-max 7` or `3`. This is the next immediate Muse tuning item.
+- Muse currently recommended flags: Q8 draft, `-ngld 99`, `-devd Vulkan0`, `--lazy-mode on`,
+  `-fit off`, `-lm mmap`, RPC to `.105:50052`, `-sm layer`, `-ts 470,530`, `-t 8 -tb 8`,
+  `--poll 50`, `-b 4096`, `-ub 512`, `-ctk q8_0 -ctv q8_0`, `--cache-type-k-swa f16
+  --cache-type-v-swa f16`, `-fa on`, `-c 256000`, `-np 2`, `-kvu -ctxcp 16`, `-cms 8192`,
+  `--cache-prompt`, `--cache-ckpt-device -cvram 512` (increase if needed), `--jinja`,
+  `--reasoning-format auto`, official sampling, `--host 0.0.0.0 --port 8080`, mmproj etc.
+  Env: `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 LLAMA_DFLASH_DEV=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`.
+- Current user launch had `-cram 8192`; on 16 GiB UMA this is risky for long sessions. Prefer
+  `--cache-ram 1024` (or 2048) and optionally `--no-cache-idle-slots`, unless prompt-cache hit
+  rate is proven critical.
+
+---
+
+## 5. Ranked master plan — current status and next work
+
+Ranking is by expected impact on the actual Qwen4 400k / Muse workloads, not by novelty.
+P0 items are done. Items 1-12 are the remaining ranked opportunities.
+
+### P0 — DONE (2026-12-19)
+
+1. **`dequant_cache` RDNA1 guard** (`06914f828`, patch 0010). Already inside the current binary
+   because upstream #34421 is in base `8f3abefc7`. Exclude `AMD_RDNA1` from whole-cache F16
+   conversion. Expected from issue #34753: Qwen4 pp +4.1/+7.3/+9.4% at 16/64/128k, tg +2.5% at
+   128k, and less `prealloc_x` / ~300 MiB more available RAM. **Not yet end-to-end re-measured
+   on our host after applying** — next time a Qwen4 server is started, A/B or at least record
+   16/64/128k pp and RSS.
+2. **RPC graph-cache age eviction** (`3a3fa4c98`, patch 0011). Issue #34917: worker RSS grew
+   ~40 MiB/min on Qwen4 131k and OOMed in 20-30 min. New behavior: seq + last_used on both
+   sides, age 1024 graph commands, retired graphs held until sync (batch 64), oldest-first cap,
+   RPC minor 1 exact-match. `test-rpc-multi-server` passed including 1100-command idle reuse.
+   **Not yet RSS-profiled on a live long Qwen4 request**; verify worker RSS over 10-15 min.
+
+### P1 — immediate high-value work (next 1-3 sessions)
+
+#### 1. Muse DFlash: keep verify batch <= 8, restore p_min
+
+**Why:** Vulkan has a dense decode cliff at 9-20 rows (issue #34078: 7900XTX 8 rows 555 t/s,
+9 rows 293 t/s, 16 rows 465 t/s). `mul_mat_vec_max_cols = 8` in
+`ggml/src/ggml-vulkan/ggml-vulkan-types.h:408`; above 8 rows dense `mul_mat` leaves MMV for
+tiled path, which is slower for small batches. Muse DFlash `n_max 15` verifies 16 rows; `n_max 7`
+verifies 8 rows; `n_max 3` verifies 4 rows.
+
+**Action:** A/B on Muse with official sampling unchanged, reasoning and code prompts:
+
+- `--spec-draft-n-max 7 --spec-draft-p-min 0.5`
+- `--spec-draft-n-max 3 --spec-draft-p-min 0.5`
+- `--spec-draft-n-max 7 --spec-draft-p-min 0.0`
+- `--spec-draft-n-max 15 --spec-draft-p-min 0.5`
+
+Record acceptance (`accepted/drafted`), reasoning tokens, tg. Reference from #34109 on
+Qwen4: no-spec 57.7 t/s; `n_max 7` prose 45.1; `n_max 3` prose 63.8; `n_max 7 + p_min 0.6`
+prose 60.6; code stays ~80-84. Do not blindly set 16; optional later code experiment:
+raise dense `mul_mat_vec_max_cols` only to 10/12 (RDNA3.5 optimum was 12, 16 regressed at B16),
+test on gfx1013 before committing. This is not a ready patch.
+
+#### 2. Density gate for `MUL_MAT_ID` — PR #27332
+
+**Why:** fixed `ids->ne[1] <= 8` cutoff evicts MMV too early on 256-expert/top-8 Qwen4;
+for batch 9-64, token-expert overlap is still low. PR measured on **BC-250 gfx1013**:
+B=9 **+36%**, B=16 **+27%**, B=64 **+21%**, B<=8 neutral, pp512 neutral (303-304 t/s),
+`test-backend-ops -o MUL_MAT_ID` 872/872.
+
+**Action:** apply 9-line gate in `ggml_vk_use_mul_mat_vec_id`:
+`n_tokens = ids->ne[1]`, `n_expert_used = ids->ne[0]`, `n_expert = src0->ne[2]`;
+return false if `n_tokens > 64` or `n_tokens * n_expert_used > 2 * n_expert`; keep type filter.
+Affects Qwen4 MoE only, **not Muse dense**. Useful when Qwen4 runs DFlash or multi-slot batches
+with >8 rows. Verify `test-backend-ops -b Vulkan0 -o MUL_MAT_ID`, export patch 0012, rebuild
+both hosts (Vulkan code executes on both local and RPC peer).
+
+#### 3. Qwen4 PLE hot-row cache — PR #33976
+
+**Why:** Qwen4 `qwen4exp` PLE is lazy-mmap CPU; old profile showed `GET_ROWS` 83.6 ms/block.
+PR caches hot quantized PLE rows in RAM (4-way set-associative, 524,288 rows, 36 MiB for IQ4_NL),
+dequantizes rows on host, uploads `ple_embd` directly as F32 graph input, removes graph split on
+`ggml_get_rows` and per-step vector allocations. `LLAMA_QWEN4_PLE_CACHE=0` disables.
+
+Reference (Windows/CUDA, Qwen4 Q3_K_XL): pp 13.2 -> 17.4 t/s (+32%), tg 20.5 -> 23.5 t/s
+(+15%), greedy output identical. Needs port/test on Vulkan/BC-250; likely good because PLE is
+CPU/lazy, but cache only helps repeated n-grams. Add env off switch, verify greedy parity.
+
+#### 4. Vulkan `get_rows` short rows — PR #34419
+
+**Why:** QSA has many short `get_rows` rows. PR adds 32x16 workgroup shape and vec4 path for
+f16/f32. Reference 4070: `8256x128` 26.97 -> 9.58 -> **5.05 us**; Qwen4 5090 tg 32k +1.4%,
+131k +5.7%. On BC-250 old `GET_ROWS` was 83.6 ms/block, so relative gain may be larger.
+Pure Vulkan shader; test with `test-backend-ops -o GET_ROWS`, rebuild both hosts.
+
+#### 5. Adaptive DFlash draft length — issue #34109
+
+**Why:** DFlash-family always drafts `n_max`; when acceptance is low, the verify batch costs
+more than it returns. Issue proposes EMA of accepted count per sequence in `common/speculative.cpp`
+(`accept()` is currently no-op for this family), sizing next block = EMA + allowance clamped to
+`n_min..n_max`, reset at `begin()`, opt-out via `LLAMA_DFLASH_ADAPTIVE=0`.
+
+Reference (M5 Pro, Qwen4 Q4_K_M, greedy): code 83.5 (same), prose 45.1 -> **62.4**, story
+43.3 -> **53.0**; `n_max 7` alone prose 45.1, `n_max 3` 63.8. This is the proper code fix for
+Muse reasoning slowness, after trying flags 1. Not merged; test multi-slot and acceptance.
+Previous adaptive MTP v1-v3 was reverted; DFlash adaptive is a different family and has a
+tested design, but still verify before keeping.
+
+### P2 — medium / conditional
+
+#### 6. Direct async upload to host-visible buffers — PR #34454
+
+Qwen4 pp **+34-35%** on 7900XTX with all experts CPU (`-ncmoe 99`) when copying unpinned host
+RAM directly into host-visible/UMA buffers. BC-250 is UMA with host-visible buffers, but our
+Qwen4 experts are on GPU/RPC, not CPU; PLE/token uploads may benefit. Test with Qwen4 pp and
+Muse; don't promise +30% on BC-250. Open PR; touches Vulkan async upload path; rebuild both.
+
+#### 7. `-bs` / `--backend-sampling`
+
+Issue #34857 showed on broken uncached UMA: logits read 19.45 ms of 24.33 ms/token at 26 MB/s;
+`-bs` gave Vulkan 185.8 vs 38.4 t/s. On our hosts `/etc/drirc` already fixes uncached heap, so
+the 4x issue is gone; remaining gain is avoiding CPU logits readback + sampler overhead, likely
+single-digit %. Test on Muse without grammar/tools: `-bs --temp 1.0 --top-p 0.95 --top-k 64
+--min-p 0.0`. Backend sampling is incompatible with grammar, reasoning budget, TTS, tensor split;
+our layer split is fine. Compare fixed seed; stochastic CPU/backend can differ.
+
+#### 8. Infrastructure: TTM/GTT, 2.5GbE, RPC weight cache `-c`
+
+- **TTM/GTT** (from `4claps/bc250-llama-cluster`): validated values
+  `bc250_ttm_pages_limit=3014656`, `bc250_ttm_page_pool_size=3014656` -> 11.5 GiB GTT /
+  ~12 GiB Vulkan-visible vs Fedora default ~7.9 GiB. Check our actual Vulkan heap first
+  (`amdgpu.gttsize=15200` custom kernel may already be larger). Do not raise limits just to fit
+  a model; requires memory-pressure/load/fault qualification.
+- **2.5GbE**: 4claps uses isolated 2.5GbE backend. Ministral 3 8B layer-split: prefill +55.85%,
+  but tg -29.53% vs single board. Helps prefill/big models, not a tg miracle. USB 2.5GbE ~$15-20.
+- **`ggml-rpc-server -c`**: disk weight-hash cache. Previous docs measured ~105 s re-transfer
+  without it on restart. Start peer with `-c`; cache in `~/.cache/llama.cpp/rpc` or `$LLAMA_CACHE/rpc`.
+  This is separate from graph cache; RPC graph cache is fixed in patch 0011.
+
+#### 9. Memory hygiene on 16 GiB UMA
+
+- `--cache-ram 8192` is a maximum, not preallocation, but long sessions can let prompt cache
+  compete with PLE/mmap. Prefer `--cache-ram 1024`..`2048`, optionally `--no-cache-idle-slots`.
+- `--cache-ckpt-device -cvram 512` on Muse may cause evictions; 1024-1536 for 400k Qwen4.
+- Check `MemAvailable`, swap, worker RSS, Vulkan heap under long load after patch 0011.
+
+#### 10. `MADV_POPULATE_READ` — PR #34869
+
+Replaces `MAP_POPULATE` with `MADV_POPULATE_READ` for lazy mmap. Report: Qwen4 35B Q8 on 24 GiB
+606 s -> 165 s load; 32 GiB 147 -> 90 s; QFN Q6 230 -> 36 s. Only load/TTFT; no steady pp/tg
+change. Worth applying if startup with lazy/mmap PLE is slow/swappy on 16 GiB.
+
+#### 11. Conditional / older experiments to re-test
+
+- **small-n split-K** (old patch 0017): +27-31% on pp16/pp32; current patch 0002 covers only
+  partial-N skinny, not small-n. Mostly relevant to Muse DFlash batch16 or small batch dense;
+  first test `n_max 7` to avoid batch >8 entirely.
+- **MoE MMID tile tuning** (old env `GGML_VK_BC250_MMID_TUNE=1`): +7.6% MoE pp at ub512 on
+  gemma4 in old branch. Current base has newer tile configs; re-test Qwen4 before keeping.
+- **RPC BF16 wire** (old patch 0002): +16% pp on LFM3 cluster, greedy identical; could matter
+  more for Muse hidden 6656 than Qwen4 hidden 2048, but needs rebase.
+- **Dense MMV cutoff** (issue #34078 / old PR #27652): test max_cols 10/12/16 on gfx1013 for
+  Muse; RDNA3.5 preferred 12, 16 regressed at B16. Do not commit without gfx1013 A/B.
+- **Lazy-memory fit reporting** PR #34455/#35010: fit/props report lazy weights separately
+  instead of charging host; useful for capacity diagnostics, not speed.
+- **DFlash device feature check** PR #35226: fixes unnecessary 260 MiB `layer_inp_dev` copy on
+  tensor-split target + single-GPU draft; user already works around with `LLAMA_DFLASH_DEV=0`.
+  Low priority; would remove env workaround when ported.
+- **Muse thinking-disable** PR #35191: honors `enable_thinking:false` / `reasoning_effort:none`
+  and `tool_choice:none`; correctness/template, not speed.
+
+#### 12. Low priority / not applicable now
+
+- **Tied Gemma 4 embeddings** issue #32743: `token_embd.weight` duplicated ~650 MiB GTT;
+  `--override-tensor token_embd.weight=Vulkan0` saves memory. Only Gemma 4; not Qwen4/Muse.
+- **ACE compute queues** `DryhoppedIPA/bc250-gfx1013-fix`: kernel + RADV fixes enable compute
+  queues; +25%/20.8% in Cyberpunk, CTS sync pass. No llama.cpp benchmark; risky kernel/Mesa
+  patches; not a priority for inference.
+- **40 CU unlock / core unlock**: already applied (40 CU, 8c/16t). `duggasco/bc250-40cu-unlock`
+  1.61x compute; `rw-r-r-0644/bc250-core-unlock` 2 extra cores; done.
+- **BF16 activations** PR #33975: CUDA-only allowlist, BC-250 has no bf16; not applicable.
+- **Muse SWA cache types**: patch 0006-0008 already integrated; f16 SWA + q8_0 global works.
+- **RPC graph cache live RSS**: verify after patch 0011; if memory still high, consider lowering
+  `GRAPH_CACHE_MAX_AGE` to 256 on **both** sides (must rebuild both; protocol minor exact).
+- **RPC weight cache** and `ggml-rpc-server -c` — do this operationally.
+- **Row-split RPC** (`-sm row`): old docs mention A/B on 1GbE; no current data that it beats
+  layer split; allreduce overhead likely hurts. Low priority experiment.
+- **Old Qwen4 400k profile artifacts**: `/home/nik/Documents/qwen4-400k-profile/` (charts 01-06
+  and raw logs). Re-run profile after accepted patches.
+- **`turbo*` KV types**: old branch had TurboQuant; not in current upstream base/patches. KV is
+  already q8_0, quality risk; do not chase for Qwen4 400k. PLE Q8_0 recommended.
+
+---
+
+## 6. Verified measurements and baseline numbers
+
+Use these for comparing future A/Bs. All numbers are historical unless marked.
+
+### RPC / split mode
+
+- RPC tensor-split crash fixed by patch 0001; layer split remains preferred on 1GbE.
+- RPC layer split flags: `--rpc` before `-dev`; `-ot` only backend buffer names; PLE must stay
+  CPU. RPC `-ts` order: server comma `-ts 600,400`; `llama-bench` slash `-ts 600/400`.
+- RPC pre-split reserve: before patch OOM-inducing 1790 MiB compute; after patch ~534 MiB.
+- `-ub 128` cost ~20% pp vs larger; `-ub 512` at 400k, `-ub 1024` at 32-64k (Muse 1024 was
+  worse than 512: no-spec 161.1 vs 170.2).
+- RPC weight hash cache: old test showed ~105 s re-transfer without `-c`.
+- RPC graph cache before patch 0011: Qwen4 IQ3_XXS 131k worker 73 -> 757 MiB over 17.3 min
+  (~40 MiB/min), OOM 20-30 min; issue's patched run 73 -> 108 MiB over 10 requests/15 min.
+- `GGML_VK_MAX_NODES_PER_SUBMIT=500` on both hosts; `GGML_VK_ALLOW_SYSMEM_FALLBACK=0`.
+
+### Qwen4 / 400k history
+
+- Split-K: `m=260 n=512 k=8192` 645 -> 420 us (-35%).
+- Diverse-token full-ubatch warmup: first request pp 515 -> 684 t/s (+33%).
+- Device checkpoint: 73.17 MiB save ~37 ms vs ~0.7 s host/old path; total old checkpoint
+  overhead ~1.4-1.5 s/request; `-cvram` budgets device checkpoints, async oldest-first eviction.
+- 400k + Q8 KV + `-np 2` + `-cvram 1024` verified; `-cvram 128` forced evictions on background
+  thread and server kept serving; old profile files under `/home/nik/Documents/qwen4-400k-profile/`.
+- PLE `GET_ROWS` 83.6 ms/block in old profile (strong candidate for PR #33976/#34419).
+- `sel_group=1` produces garbage at 64k even without spec; stay group 8.
+- Adaptive MTP v1-v3 tried and fully reverted; do not reintroduce without a new design.
+- `dequant_cache` issue #34753 on same board/model: ON vs OFF 16k 526.47 -> 548.83,
+  64k 461.45 -> 497.73, 128k 383.96 -> 423.84, 128k tg 59.10 -> 60.59, RAM 608/160/502 ->
+  914/853/241 MiB. Patch 0010 applied; host re-measure pending.
+
+### Muse / DFlash history
+
+- Baseline `-ts 530,470` + Q8 draft: pp 145.9 / tg 27.2; no-spec 170.2 pp; single-node
+  all-53-GPU no draft 181.0 pp; layer0-on-CPU 37.0 pp.
+- `-ts 470,530 -devd Vulkan0` + `LLAMA_DFLASH_DEV=0`: **163.8 pp / 32.6 tg**.
+- `LLAMA_DFLASH_DEV=0` switches target-feature copy from device buffer (520 MiB) to host copies;
+  log says `DFlash target features via host copies` vs `via device buffer`.
+- Official sampling verified live via `/props` and `/apply-template`:
+  `chat_template_caps.supports_reasoning_effort = true`,
+  `reasoning_effort_levels = ["low","medium","high","xhigh"]`,
+  `reasoning_effort_rejected = ["minimal","max"]`.
+  `/apply-template` verified `low=8`, `medium=32`, `high=256`, `xhigh=512`; no parameter -> 512;
+  `none`/`off` -> 512 (not forwarded); `minimal`/`max` -> HTTP 400. Works both top-level
+  `reasoning_effort` and `chat_template_kwargs`.
+- Live reasoning slowdown: task 144 had `n_decoded` 612 -> 1254, tg 7.1-7.4 t/s; memory/swap
+  fine; root cause was low acceptance with full DFlash block after removing p_min. Restore
+  `--spec-draft-p-min 0.5` or use `n_max 7/3`.
+- Low-acceptance diagnosis on live server: Q4_K_M draft + p_min 0.7: temp 0 -> 48/71 67.6%,
+  tg 21.27; temp 1 one run 44/100 44.0%, tg 16.65; another 100/161 62.1%, tg 21.47; repetitive
+  59/59 100%, tg 46.88. Official draft quant and sampling matter.
+- Muse build: 52 layers; all offloaded 53/53 expected; `CPU_Mapped` healthy 721.42 MiB; bad
+  auto-fit leaves layer0/981.12 MiB -> pp 37.
+- DFlash batch cliff: issue #34078; ALiBi/other details not needed; keep verify <=8.
+
+### Patch verification run (2026-12-19)
+
+- `test-rpc-multi-server` on `.105` with two `ggml-rpc-server` processes on `Vulkan0` (ports
+  50352/50353): **TEST_RC=0**. Exercises graph reuse, free-buffer cache sync, cap eviction, and
+  1100-command idle reuse after age expiry.
+- `test-backend-ops -b Vulkan0 -o FLASH_ATTN_EXT -p "hsk=256"` on `.105`: **261/261 tests
+  passed, 3/3 backends OK** (quant K/V cases included).
+- Full `FLASH_ATTN_EXT` run exceeded 300 s and was killed (not a failure; target subset passed).
+- Clean `git am patches/00*.patch` on `8f3abefc7` in `/tmp/opencode/llama-verify-p0p1`:
+  **AM_RC=0**, tree diff vs master empty except `patches/`.
+- Builds on both hosts: `cmake --build build -j8` rc=0; both at `83f646bb3`.
+
+---
+
+## 7. Launch recipes / quick flags
+
+### RPC peer (.105)
+
+```sh
+cd ~/llama250.cpp
+./build/bin/ggml-rpc-server -H 0.0.0.0 -p 50052 -t 6 -c
+```
+
+`-c` enables disk weight hash cache; keep it on. Expose `Vulkan0` (`-d Vulkan0`), not CPU; remote
+`~/llama.cpp/build/bin/ggml-rpc-server` is old/vanilla and must not be used with new client
+(protocol minor 1 mismatch is now explicit).
+
+### Qwen4 400k (main .104)
+
+Recommended starting point, not exact user launch:
+```sh
+GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500 \
+./build/bin/llama-server -m ~/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --rpc 192.168.1.105:50052 -ngl 99 -sm layer -ts 600,400 -fa on \
+  -c 400000 -np 2 -b 4096 -ub 512 -ctk q8_0 -ctv q8_0 \
+  -kvu -ctxcp 8 -cms 8192 -cram 1024 --cache-prompt \
+  --cache-ckpt-device -cvram 1536 \
+  --jinja --reasoning-format auto --host 0.0.0.0 --port 8080 \
+  ...
+```
+PLE must stay CPU with Q8_0; MTP `--spec-draft-n-max 3` (or 5). If `-cram 8192` is currently in
+launch script, reduce to 1024/2048 for memory headroom; check actual need.
+
+### Muse 256k (main .104)
+
+```sh
+GGML_VK_ALLOW_SYSMEM_FALLBACK=0 LLAMA_DFLASH_DEV=0 GGML_VK_MAX_NODES_PER_SUBMIT=500 \
+./build/bin/llama-server -m ~/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  -md <draft.gguf> \
+  --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-p-min 0.5 \
+  -ngl 99 -ngld 99 -devd Vulkan0 -fit off --lazy-mode on -lm mmap \
+  --rpc 192.168.1.105:50052 -sm layer -ts 470,530 \
+  -t 8 -tb 8 --poll 50 -b 4096 -ub 512 \
+  -ctk q8_0 -ctv q8_0 --cache-type-k-swa f16 --cache-type-v-swa f16 -fa on \
+  -c 256000 -np 2 -kvu -ctxcp 16 -cms 8192 -cram 1024 \
+  --cache-prompt --cache-ckpt-device -cvram 512 \
+  --jinja --reasoning-format auto \
+  --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0.0 \
+  --presence-penalty 0.0 --repeat-penalty 1.0 \
+  --host 0.0.0.0 --port 8080 \
+  --mmproj <mmproj.gguf> \
+  --image-min-tokens 1024 --image-max-tokens 4096 --video-fps 2
+```
+
+Notes: `<draft.gguf>` is `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` and `<mmproj.gguf>` is
+`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`; check `~/models/`, `~/models/dflash/` and
+`~/models/mmproj/` for the exact paths. If `-ts 550,450` is still in script, switch to `470,530`
+and confirm `-devd Vulkan0`. `--spec-draft-n-max 7 --spec-draft-p-min 0.5` is current
+recommended test; also try 3. Do not change official sampling unless explicitly comparing quality.
+
+### Useful env / diagnostics
+
+- `GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=1` for per-op profiling.
+- `GGML_RPC_DEBUG=1` on peer/client for RPC graph behavior (verbose).
+- `LLAMA_QWEN4_PLE_CACHE=0` once PR #33976 is ported (not present yet).
+- `LLAMA_DFLASH_ADAPTIVE=0` once #34109 is implemented (not present yet).
+- Server `/props` and `/apply-template` are useful to verify template/sampling/reasoning.
+- `curl /health`, `/slots`, `/metrics` (if `--metrics`); collect `timings.predicted_ms`,
+  `n_decoded`, acceptance counters.
+
+---
+
+## 8. Verification and A/B protocol
+
+- One change at a time; ABBA or at least fixed order + sentinel run; record wall time, pp/tg,
+  acceptance, memory, clocks.
+- Kernel tests: `./build/bin/test-backend-ops -b Vulkan0 -o <OP>`; targeted `-p "hsk=256"` etc.
+  Full FA suite can take >5 min; use targeted patterns or allow long timeout.
+- RPC integration test: start two `ggml-rpc-server` on `.105` and run
+  `./build/bin/test-rpc-multi-server 127.0.0.1:PORT1 127.0.0.1:PORT2`; ensure processes cleaned
+  by PID.
+- RPC graph cache correctness requirements:
+  - client and server must agree on evicted uids at every command; both increment seq on every
+    graph command including uid 0; both prune stale entries before lookup;
+  - `free_buffer` clears maps on both sides; seq stays monotonic (currently not reset);
+  - retired graphs must remain alive until backend sync;
+  - protocol minor exact match prevents mixed builds.
+- If changing `GRAPH_CACHE_MAX_AGE` or `GRAPH_CACHE_MAX` / `GRAPH_RETIRE_MAX`, update both sides
+  and rebuild both hosts; run `test-rpc-multi-server` and live RSS profile.
+- Quality: greedy temp 0/seed fixed comparison for patches; perplexity/KLD not available, but
+  compare token IDs on prompts where possible. Never accept a patch that breaks 64k output.
+- `git am` clean replay and `git diff --check` before commit; never commit unverified perf.
+
+---
+
+## 9. Artifact / script map
+
+- Local repo: `/home/nik/Documents/llama250.cpp`; local temp artifacts: `/tmp/opencode/`.
+- 400k profile and charts: `/home/nik/Documents/qwen4-400k-profile/` (`01_startup_memory.png`,
+  `02_prefill_op_breakdown.png`, etc.).
+- Old historical docs (from old 36-patch branch): `/tmp/opencode/olddocs/` — useful background,
+  not current build state. Contains stale advice (int-dot, old split-K/MMID env knobs, 2.5GbE,
+  old core count etc.). Treat as history only.
+- Old bench/diagnostic scripts on local: `/tmp/opencode/` (`bench_32k.py`, `bench_64k*.py`,
+  `bench_q3q4.py`, `ab*.py`, `analyze_profile.py`, etc.); on `.104:/tmp/`:
+  `req_muse.py`, `muse_run.sh`, `muse_*.sh`, `muse_probe*.py`, `gguf_sizes.py`,
+  `test_reason.py`, `test_apply_reason.py`, etc.
+- Recent bundle/patch dirs: `/tmp/opencode/p0p1/`, `/tmp/opencode/llama250-p0-p1.bundle`,
+  `/tmp/opencode/llama250-p0p1-docs.bundle`, `/tmp/opencode/llama-verify-p0p1/`.
+- Current patch list: `patches/0001..0011`, README table; patch names canonical.
+- Web research artifacts (issues/PRs saved): `/tmp/opencode/gh/` (`body-*.md`, `prbody-*.md`,
+  `repos-readmes.md`, `4claps-*.md`, etc.); key links can be re-fetched with `gh`.
+
+Key upstream issues/PRs to revisit:
+
+- #34753 dequant_cache RDNA1 regression (fixed in patch 0010)
+- #34917 RPC graph-cache RSS growth (server fix in patch 0011; live RSS verify pending)
+- #27332 density gate MUL_MAT_ID (next code patch candidate)
+- #34109 adaptive DFlash draft length (next longer code project)
+- #33976 Qwen4 PLE cache, #34419 short get_rows, #34454 async upload
+- #34869 MADV_POPULATE_READ, #34857 logits host read/`-bs`, #34078 batch 9-20 cliff
+- #28507 FA shmem staging (patch 0009), #25207 original FA issue
+- #35154 SWA cache types (patches 0006-0008)
+- #30954 RPC tensor-split crash (patch 0001), #32634 HOST_CACHED (drirc fixed)
+- #303?/old `#27332` discussion #25356; PR #27652 dense MMV override closed (per-device tuning)
+- Community: `4claps/bc250-llama-cluster` (TTM, 2.5GbE, benchmark matrix),
+  `DryhoppedIPA/bc250-gfx1013-fix` (compute queue; not inference priority),
+  `duggasco/bc250-40cu-unlock`, `rw-r-r-0644/bc250-core-unlock`,
+  `mothenjoyer69/bc250-documentation`, `elektricM/amd-bc250-docs`.
+
+---
+
+## 10. Dead ends / do not repeat
+
+- Mesa int-dot patch on gfx1013: retracted, produces garbage. Keep stock Mesa `int dot: 0`.
+- RPC tensor split for these workloads on 1GbE: crash fixed, but layer split is practical;
+  don't chase tensor split.
+- Adaptive MTP v1/v2/v3: implemented, measured, reverted. DFlash adaptive is separate; don't
+  resurrect MTP adaptive without new evidence.
+- `sel_group=1`: broken/un-grouped path gives garbage at 64k; keep 8.
+- Forcing large/small `MUL_MAT_ID` tiles: old experiments neutral/negative; density gate is the
+  selected approach.
+- FA staging extensions for prefill/shallow other head dims: no gain, prefill slightly negative.
+- RPC async cross-backend copy on 1GbE: neutral; only for faster interconnect.
+- Import-based HOST_CACHED workaround patch (`GGML_VK_HOST_MALLOC_CACHED`): not needed; root
+  cause fixed by `/etc/drirc`; old custom import approach was based on a custom kernel config
+  missing HOST_CACHED heaps and was abandoned.
+- `GGML_VK_FA_QUANT_STAGING=1` old optional path: neutral at tested depths; not in current lean
+  patch series.
+- BF16 activations (`--act-type bf16` upstream PR #33975): CUDA/no-bf16 hardware, not now.
+- `--override-tensor token_embd.weight=Vulkan0` for Qwen4/Muse: only tied-Gemma issue.
+- `GGML_VK_DISABLE_COOPMAT=1`? Not needed on gfx1013 (no coopmat); don't add unnecessary env.
+- Full FA test with 300s timeout — it takes longer; use targeted `-p` or long timeout, don't
+  conclude failure from timeout.
+- Don't restart test servers and leave them running; user's own server may use 8080.
+
+---
+
+## 11. Session log
+
+### 2026-12-19 — P0 dequant guard + RPC graph cache
+
+- Read old docs / issue research; identified that current fork base `8f3abefc7` already includes
+  upstream #34421 `dequant_cache`, so issue #34753 regression is live in current binaries.
+- Applied one-line RDNA1 guard in `ggml-vulkan.cpp`; exported patch 0010; commit `06914f828`.
+- Implemented RPC graph cache age eviction on both client and server; added retire queue and
+  oldest-first cap fallback; bumped RPC minor to 1 with exact minor check; added age-eviction
+  test to `tests/test-rpc-multi-server.cpp`; commit `3a3fa4c98` (amended to include test).
+- Exported patch 0011; updated `patches/README.md` rows 0010/0011 and fixed `git am` glob to
+  `patches/00*.patch`; docs commit `83f646bb3`.
+- Verified clean `git am` on upstream `8f3abefc7`; built both hosts; ran RPC multi-server test
+  (rc 0) and targeted FA 261/261; pushed `fork/master`; hosts reset to `83f646bb3`.
+- No servers left running. Not yet measured live Qwen4 pp/tg or worker RSS after fixes.
+
+### Earlier history (compressed)
+
+- Fixed RPC tensor-split UAF and internal top-k serialization (patch 0001); layer split + RPC
+  flags tuned; `-ub` tradeoffs; Q8 PLE recommended.
+- Added split-K patch 0002 (+35% target shape), diverse warmup 0003 (+33% first pp), device
+  checkpoints 0004/0005 (73 MiB ~37 ms, async eviction), upstream syncs to `ce045362e`,
+  `e922afc6e`, `8f3abefc7`, SWA cache types PR #35154 (0006-0008), FA shmem staging PR #28507
+  narrowed to UMA (0009).
+- Measured Muse slider: `-ts 470,530` + `LLAMA_DFLASH_DEV=0` = 163.8 pp / 32.6 tg; Q8 draft
+  official; reasoning_effort verified; reasoning slowness traced to full DFlash block without
+  p_min; recommended p_min 0.5 / n_max 7.
+- Research sweep of issues/PRs/community docs recorded in section 5 plan; top future code
+  candidates: #27332 density gate, #33976 PLE cache, #34419 short get_rows, #34109 adaptive
+  DFlash, #34454 async upload; operational: `rpc-server -c`, TTM check, 2.5GbE, `-cram` cap.
+
+---
+
+## 12. How to update this file
+
+- After every non-trivial action, add a dated entry under "Session log" with: what changed,
+  commit/patch, host build status, exact tests/measurements, and what remains unverified.
+- Update the "Current repository and host state" section when HEAD or host state changes.
+- Mark plan items as DONE / REJECTED with commit/issue and numbers; keep rejected items in dead
+  ends so future sessions do not repeat them.
+- Record exact commands only when verified on these hosts; mark stale/old branch commands clearly.
+- Keep this file in English and commit it with the rest of the docs (`docs : ...`), push `fork`,
+  and deliver the bundle to both hosts when source or patch docs change.
