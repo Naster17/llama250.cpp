@@ -1,0 +1,32 @@
+From 26200de389ccda5eb4ddea576037aca776585791 Mon Sep 17 00:00:00 2001
+From: Andrew Johnson <andrew.johnson@arjohnsonau.com>
+Date: Sat, 12 Dec 2026 00:29:45 +0800
+Subject: [PATCH 3/8] vulkan : write unpinned async uploads directly into
+ host-visible buffers
+
+set_tensor_2d_async copied unpinned host data through a staging buffer and a GPU copy, even when the destination buffer is host-visible (ReBAR). Use ggml_vk_buffer_write_2d for that case, as the sync set_tensor path does. Other buffers keep the staging path.
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index aef33562c..b699f4907 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16404,7 +16404,10 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+ 
+     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+ 
+-    if (!ret) {
++    if (!ret && (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
++        ggml_vk_synchronize(ctx);
++        ggml_vk_buffer_write_2d(buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
++    } else if (!ret) {
+         const size_t staging_size = size * n_copies;
+         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
+         ggml_vk_sync_buffers(nullptr, cpy_ctx);
+-- 
+2.56.1
+

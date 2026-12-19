@@ -1,0 +1,29 @@
+From 8c5a268d4df3dab39c0c5b91e981996556e0fa1d Mon Sep 17 00:00:00 2001
+From: Jeff Bolz <jbolz@nvidia.com>
+Date: Sat, 19 Dec 2026 00:08:42 -0600
+Subject: [PATCH 2/8] vulkan: fix get_rows shader recipe types
+
+Assisted-by: Codex
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 85e04c66a..aef33562c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4034,9 +4034,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_type    type;
+         const char * name;
+         size_t       len;
+-        const void * data;
++        const char * data;
+         size_t       len_f32;  // f32 destination, absent for i32
+-        const void * data_f32;
++        const char * data_f32;
+     };
+     const vk_get_rows_shader get_rows_shaders[] = {
+         { GGML_TYPE_F32,       "f32",       get_rows_f32_len,     get_rows_f32_data,     get_rows_f32_f32_len,     get_rows_f32_f32_data     },
+-- 
+2.56.1
+
