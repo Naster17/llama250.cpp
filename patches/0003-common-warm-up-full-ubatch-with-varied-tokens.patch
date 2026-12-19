@@ -1,0 +1,47 @@
+From d22cfdff93de58edf1071c8b90e73cc05ca0bd2c Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Thu, 17 Dec 2026 03:29:02 +0100
+Subject: [PATCH 3/5] common : warm up full ubatch with diverse tokens
+
+Warm up a full physical ubatch instead of only one or two tokens, using
+varied tokens rather than repeating one token (often EOS). This compiles the
+prefill pipelines, touches all MoE experts, and faults in PLE/ngram rows
+instead of warming a single row and resetting the PLE window every token.
+
+Assisted-by: pi
+---
+ common/common.cpp | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/common/common.cpp b/common/common.cpp
+index 7fd7cb119..1ffc3431e 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2002,7 +2002,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+             tmp.push_back(decoder_start_token_id);
+         }
+         if (llama_model_has_decoder(model)) {
+-            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
++            // Warm up a full physical ubatch, not just 1-2 tokens: prefill shapes
++            // compile the prefill pipelines and fault in the weights they touch.
++            // Use varied tokens instead of repeating one (often EOS): PLE/ngram
++            // lookups would otherwise warm a single row and reset every window.
++            size_t n_warm = (size_t) std::max(1, std::min(params.n_ubatch, params.n_batch));
++            n_warm = std::min(n_warm, (size_t) llama_n_ctx(lctx));
++            const llama_token first = bos != LLAMA_TOKEN_NULL ? bos : 0;
++            tmp.assign(1, first);
++            const int32_t n_vocab = std::max(1, llama_vocab_n_tokens(vocab));
++            while (tmp.size() < n_warm) {
++                const uint32_t i = (uint32_t) tmp.size();
++                llama_token t = (llama_token) ((i * 2654435761u + 12345u) % (uint32_t) n_vocab);
++                if (t == eos || t == first) {
++                    t = (llama_token) ((t + 1) % n_vocab);
++                }
++                tmp.push_back(t);
++            }
+             common_batch batch = common_batch_get_one(lctx, tmp);
+             std::vector<float> zeros;
+             common_batch_set_zero_state(batch, model, zeros);
+-- 
+2.56.1
+

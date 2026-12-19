@@ -1,0 +1,21 @@
+# llama250.cpp patches
+
+Patches applied on top of upstream llama.cpp
+
+- Upstream base: `ggml-org/llama.cpp` commit `e922afc6eaafefa3aafe1ef5a806643171b46841`
+- Format: `git format-patch` files with English commit messages and unified diffs
+- Apply to a clean upstream checkout in numeric order:
+
+```sh
+git am /path/to/llama250.cpp/patches/000*.patch
+```
+
+The source tree in this repository already has all patches applied.
+
+| # | Patch | Files | Purpose |
+|---|-------|-------|---------|
+| 0001 | `0001-rpc-fix-async-graph-lifetime-and-internal-op.patch` | `ggml/src/ggml-rpc/ggml-rpc.cpp` | Keep cached/uncached RPC graph metadata and pairwise allreduce contexts alive until backends are synchronized, fixing use-after-free crashes during async compute and graph-cache rebuild/eviction. Serialize internal op ids so internal custom ops such as `ggml_internal_top_k_rows` are not treated as client function pointers. |
+| 0002 | `0002-vulkan-split-K-for-skinny-partial-N-matmuls.patch` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Split K once for skinny partial-N matmuls when the tile count does not cover the shader core count on RDNA1/non-coopmat devices, improving occupancy without extra weight reads. |
+| 0003 | `0003-common-warm-up-full-ubatch-with-varied-tokens.patch` | `common/common.cpp` | Warm up a full physical ubatch with varied tokens instead of one repeated token, compiling prefill pipelines, touching all MoE experts, and warming PLE/ngram rows. |
+| 0004 | `0004-llama-independent-device-sequence-state-snapshots.patch` | `include/llama.h`, `src/llama-context.h`, `src/llama-context.cpp`, `common/common.h`, `common/common.cpp` | Add independent per-sequence device state snapshots, ordered metadata/tensor chunk storage, device-to-host state materialization, and thread-safe checkpoint payload helpers. |
+| 0005 | `0005-server-device-prompt-checkpoints-async-eviction.patch` | `common/arg.cpp`, `common/common.h`, `tools/server/server-context.cpp`, `tools/server/server-slot-sched.h` | Add `--cache-ckpt-device` (`--cache-ckpt-vulkan`) and `-cvram` / `--cache-ckpt-vram` options. Keep prompt checkpoints in Vulkan/RPC device buffers up to the configured total size limit and move the oldest checkpoints back to host memory on a background CPU thread with 1 MiB copy slices. |
