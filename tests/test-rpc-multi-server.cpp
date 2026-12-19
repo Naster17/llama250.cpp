@@ -160,10 +160,10 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(result[i] == data_a[i] + data_b2[i]);
         }
 
-        // The server and the client must also agree on the number of cached graphs after a buffer is freed:
-        // both evict all of their graphs when GRAPH_CACHE_MAX (1024) is reached. Cache graphs, free a buffer,
-        // cache graph X and enough other graphs to reach the limit only with the graphs from before the free.
-        // The server must not drop X while the client still counts it as cached.
+        // The server and the client must agree on the set of cached graphs after a buffer is freed and
+        // when the cache reaches its size limit. Cache graphs, free a buffer, cache graph X and enough
+        // other graphs to reach GRAPH_CACHE_MAX (1024) only with the graphs from before the free. The
+        // server must not drop X while the client still counts it as cached (oldest-first eviction).
         for (int i = 0; i < 600; i++) {
             graph_add->uid = 0x10000 + i;
             GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
@@ -192,6 +192,21 @@ int main(int argc, char ** argv) {
         ggml_backend_tensor_get(c, result, 0, sizeof(result));
         for (int i = 0; i < 4; i++) {
             GGML_ASSERT(result[i] == data_a[i] + data_b3[i]);
+        }
+
+        // A graph idle for longer than GRAPH_CACHE_MAX_AGE graph commands is evicted on both
+        // sides. Reusing it must resend the full graph instead of asking for a recompute.
+        for (int i = 0; i < 1100; i++) {
+            graph_add->uid = 0x40000 + i;
+            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        }
+        const float data_b4[4] = { -1.0f, -2.0f, -3.0f, -4.0f };
+        ggml_backend_tensor_set(b, data_b4, 0, sizeof(data_b4));
+        graph_add->uid = uid_x;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(c, result, 0, sizeof(result));
+        for (int i = 0; i < 4; i++) {
+            GGML_ASSERT(result[i] == data_a[i] + data_b4[i]);
         }
 
         ggml_backend_buffer_free(buffer_graph);
