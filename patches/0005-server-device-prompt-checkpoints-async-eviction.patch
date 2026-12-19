@@ -1,7 +1,7 @@
-From 5fe3d271665937d58be9a86935e37a5b371f15f8 Mon Sep 17 00:00:00 2001
+From d68d8de726ee719583bc81b4a79834628167ad3b Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH 5/5] server : keep prompt checkpoints in device buffers with
+Subject: [PATCH 5/8] server : keep prompt checkpoints in device buffers with
  async eviction
 
 Add --cache-ckpt-device (--cache-ckpt-vulkan) and -cvram / --cache-ckpt-vram

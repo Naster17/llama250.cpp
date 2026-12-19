@@ -1,7 +1,7 @@
-From d22cfdff93de58edf1071c8b90e73cc05ca0bd2c Mon Sep 17 00:00:00 2001
+From 646d68b4c2d4decd7e97b57a8a291d04cd0dfbe9 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH 3/5] common : warm up full ubatch with diverse tokens
+Subject: [PATCH 3/8] common : warm up full ubatch with diverse tokens
 
 Warm up a full physical ubatch instead of only one or two tokens, using
 varied tokens rather than repeating one token (often EOS). This compiles the

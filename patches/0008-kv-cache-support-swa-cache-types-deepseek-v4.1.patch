@@ -1,4 +1,4 @@
-From a11a4c68c9d242ecb3ac0b93c140d8c03c164521 Mon Sep 17 00:00:00 2001
+From 4e56d84cc96b9150c4f5e85c532de4d677cf0661 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:45:37 +0100
 Subject: [PATCH 8/8] kv-cache: support the SWA cache types with DeepSeek V4.1
