@@ -1360,7 +1360,15 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // The scalar shader's column loop is empty if there are more thread groups than KV columns.
     result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
 
-    result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
+    // Staging K/V through shared memory was gated to NVIDIA when introduced (#19625).
+    // On AMD RDNA UMA (e.g. BC-250 / gfx1013) scalar FA is a large win as well, including
+    // for head sizes >= 256: measured on BC-250 with Qwen4-35B-A3B (hsk/hsv = 256) and
+    // gemma-4-26B-A4B (hsk/hsv = 256/512), with gains growing with KV depth.
+    // Restrict to UMA because discrete RDNA2 reports in PR #28507 show test-backend-ops
+    // crashes for head sizes 72 and 320/256, while BC-250 UMA passes. GCN is untouched.
+    const bool amd_rdna_uma = device->vendor_id == VK_VENDOR_ID_AMD &&
+                              device->architecture != AMD_GCN && device->uma;
+    result.shmem_staging = ((device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) || amd_rdna_uma) ? 1 : 0;
 
 #if VK_HEADER_VERSION >= 287
     // Honeykrisp: with row split, K/V loads from the buffer are the bottleneck. Staging them and 8 subgroups for 16-row blocks is 1.4x to 2.5x faster (M3 Max).
