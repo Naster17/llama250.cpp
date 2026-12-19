@@ -1019,6 +1019,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // per-sequence draft length adapted from the recent acceptance (LLAMA_DFLASH_ADAPTIVE=0 disables)
+    bool adaptive = true;
+    std::vector<float>   acc_ema;       // EMA of accepted draft tokens per sequence
+    std::vector<int32_t> n_draft_last;  // draft length submitted by the previous draft()
+    std::vector<int32_t> n_draft_next;  // draft length for the next draft()
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1105,6 +1111,16 @@ protected:
         }
         this->n_max = this->params.n_max;
 
+        {
+            const char * env = getenv("LLAMA_DFLASH_ADAPTIVE");
+            adaptive = env == nullptr || atoi(env) != 0;
+            acc_ema.assign(n_seq, (float) this->n_max);
+            n_draft_last.assign(n_seq, 0);
+            n_draft_next.assign(n_seq, this->n_max);
+            LOG_INF("%s: adaptive draft length %s (n_max=%d, n_min=%d)\n",
+                    __func__, adaptive ? "enabled" : "disabled", this->n_max, this->params.n_min);
+        }
+
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
 
@@ -1177,6 +1193,18 @@ protected:
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
 
+    // the draft length for this round, recording what was submitted for the next accept()
+    int32_t next_draft_len(llama_seq_id seq_id) {
+        int32_t n_draft = params.n_max;
+        if (adaptive && this->n_max > 0) {
+            const int32_t n_lo = std::max(1, params.n_min);
+            const int32_t n_hi = std::max(0, this->n_max);
+            n_draft = std::min(n_hi, std::max(n_lo, n_draft_next[seq_id]));
+        }
+        n_draft_last[seq_id] = n_draft;
+        return n_draft;
+    }
+
 public:
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
@@ -1201,6 +1229,10 @@ public:
         if (N <= 0) {
             return;
         }
+
+        // a new sequence starts optimistic: the first acceptance round decides whether to shrink
+        acc_ema[seq_id]      = (float) this->n_max;
+        n_draft_next[seq_id] = this->n_max;
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
         if (pos_max < N - 1) {
@@ -1352,7 +1384,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = next_draft_len(seq_id);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1414,8 +1446,21 @@ public:
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!adaptive || is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        // n_accepted counts the accepted draft tokens; it cannot exceed what this round submitted
+        const int32_t submitted = n_draft_last[seq_id];
+        const int32_t accepted  = std::min<int32_t>(n_accepted, submitted);
+        acc_ema[seq_id] = 0.7f*acc_ema[seq_id] + 0.3f*(float) accepted;
+
+        // round the EMA and leave a little room to grow; the clamp keeps the next block valid
+        const int32_t n_lo = std::max(1, params.n_min);
+        const int32_t n_hi = std::max(0, this->n_max);
+        int32_t next = (int32_t) std::lround(acc_ema[seq_id] + 0.5f);
+        n_draft_next[seq_id] = n_hi > 0 ? std::min(n_hi, std::max(n_lo, next)) : 0;
     }
 };
 
@@ -1562,7 +1607,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = next_draft_len(seq_id);
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1741,7 +1786,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = next_draft_len(seq_id);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
