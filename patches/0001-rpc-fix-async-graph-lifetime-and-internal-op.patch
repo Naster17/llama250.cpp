@@ -1,0 +1,180 @@
+From 9a53df408d365a63afe2c8d37da7d68fb3b69b8b Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Thu, 17 Dec 2026 03:29:02 +0100
+Subject: [PATCH 1/8] rpc : fix async graph lifetime and internal op
+ serialization
+
+Keep cached and uncached graph metadata and pairwise allreduce contexts
+alive until the server backends are synchronized. This fixes use-after-free
+crashes when cached graphs are rebuilt or evicted while async backend work
+is still running.
+
+Serialize internal op ids in rpc_tensor and restore them on the server, so
+internal custom ops such as ggml_internal_top_k_rows are not treated as
+client function pointers.
+
+Assisted-by: pi
+---
+ ggml/src/ggml-rpc/ggml-rpc.cpp | 66 +++++++++++++++++++++++++++++++---
+ 1 file changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 3b110be4e..ed59fa82e 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -48,6 +48,8 @@ struct rpc_tensor {
+     uint64_t view_offs;
+     uint64_t data;
+     char name[GGML_MAX_NAME];
++    // the id of an internal op (see ggml_internal_op_id), empty for any other node
++    char internal_op[32];
+ 
+     int32_t use_count;
+ };
+@@ -981,9 +983,14 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
+ 
+     // Avoid sending uninitialized data over the wire
+     memset(result.name, 0, sizeof(result.name));
++    memset(result.internal_op, 0, sizeof(result.internal_op));
+     result.use_count = 0;
+ 
+     snprintf(result.name, GGML_MAX_NAME, "%s", tensor->name);
++    const char * internal_id = ggml_internal_op_id(tensor);
++    if (internal_id != nullptr) {
++        snprintf(result.internal_op, sizeof(result.internal_op), "%s", internal_id);
++    }
+     return result;
+ }
+ 
+@@ -1589,8 +1596,10 @@ static bool rpc_op_has_client_pointers(const ggml_tensor * op) {
+         case GGML_OP_MAP_CUSTOM1:
+         case GGML_OP_MAP_CUSTOM2:
+         case GGML_OP_MAP_CUSTOM3:
+-        case GGML_OP_CUSTOM:
+             return true;
++        case GGML_OP_CUSTOM:
++            // an internal op carries its id as a string, not as a client function pointer
++            return ggml_internal_op_id(op) == nullptr;
+         default:
+             return false;
+     }
+@@ -1694,6 +1703,9 @@ private:
+         ggml_backend_t          pairwise_backend = nullptr;
+         ggml_backend_buffer_ptr scratch;
+         size_t                  scratch_size = 0;
++        // Keeps the graph and tensor metadata of the last pairwise allreduce alive until the
++        // backend is synchronized: its ADD may still be running asynchronously.
++        ggml_context_ptr        pending_ctx;
+         std::vector<uint8_t>    send_buf;
+         std::vector<uint8_t>    recv_buf;
+ 
+@@ -1711,6 +1723,9 @@ private:
+     std::unordered_set<ggml_backend_buffer_t> buffers;
+     // computed graphs cached per backend, keyed by uid
+     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
++    // graphs with uid == 0 are not cached, but their buffers must stay alive until the backends
++    // are synchronized: async backend work may still reference their tensors
++    std::vector<stored_graph> pending_graphs;
+     std::vector<comm_state> comm_states;
+     // SET_TENSOR data is received in chunks through this buffer
+     std::vector<uint8_t> set_tensor_buf;
+@@ -2026,6 +2041,16 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
+     for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
+         result->op_params[i] = tensor->op_params[i];
+     }
++    if (result->op == GGML_OP_CUSTOM && tensor->internal_op[0] != '\0') {
++        static const char top_k_rows[] = "ggml_internal_top_k_rows";
++        if (strcmp(tensor->internal_op, top_k_rows) != 0) {
++            LOG_ERROR("[%s] unknown internal op id: %s\n", __func__, tensor->internal_op);
++            return nullptr;
++        }
++        struct ggml_custom_op_params * params = (struct ggml_custom_op_params *) result->op_params;
++        params->fun      = nullptr;
++        params->userdata = const_cast<char *>(top_k_rows);
++    }
+     result->flags = tensor->flags;
+     result->data = reinterpret_cast<void *>(tensor->data);
+     ggml_set_name(result, tensor->name);
+@@ -2316,12 +2341,28 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+     if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
+         LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+                 __func__, device, stored_graphs[device].size());
++        // Cached graph buffers may still be referenced by async backend work.
++        sync_all_backends();
+         stored_graphs[device].clear();
+     }
+-    stored_graph sg_tmp;
+-    stored_graph & sg = uid != 0 ? stored_graphs[device][uid] : sg_tmp;
+ 
+     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
++    stored_graph * sg_ptr;
++    if (uid != 0) {
++        // Rebuilding a cached graph in place or growing its backing buffer would invalidate
++        // tensors that the backend may still reference from an earlier async compute.
++        const bool existed = stored_graphs[device].find(uid) != stored_graphs[device].end();
++        sg_ptr = &stored_graphs[device][uid];
++        const bool needs_sync = existed || (!sg_ptr->buffer.empty() && sg_ptr->buffer.size() < buf_size);
++        if (needs_sync) {
++            sync_all_backends();
++            sg_ptr = &stored_graphs[device][uid];
++        }
++    } else {
++        pending_graphs.emplace_back();
++        sg_ptr = &pending_graphs.back();
++    }
++    stored_graph & sg = *sg_ptr;
+     if (sg.buffer.size() < buf_size) {
+         sg.buffer.resize(buf_size);
+     }
+@@ -2398,6 +2439,11 @@ void rpc_server::sync_all_backends() {
+     for (ggml_backend_t backend : backends) {
+         ggml_backend_synchronize(backend);
+     }
++    // The backends no longer reference the tensors of uncached graphs after synchronizing.
++    pending_graphs.clear();
++    for (auto & state : comm_states) {
++        state.pending_ctx.reset();
++    }
+ }
+ 
+ void rpc_server::comm_free_device(uint32_t dev_id) {
+@@ -2633,6 +2679,8 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+ 
+     // wait for the pending subgraph that produced this partial
+     ggml_backend_synchronize(backend);
++    // The backend no longer references the metadata of the previous reduction after synchronizing.
++    state.pending_ctx.reset();
+ 
+     ggml_tensor * t_wire_send = nullptr;
+     ggml_tensor * t_wire_recv = nullptr;
+@@ -2668,9 +2716,18 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+         ggml_backend_tensor_set(t_peer, state.recv_buf.data(), 0, wire_bytes);
+     }
+ 
++    // t_dst belongs to the per-request context, which the next request resets. Keep a copy
++    // of its metadata in ctx together with the reduction graph.
++    ggml_tensor * t_dst_keep = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
++    for (int i = 0; i < GGML_MAX_DIMS; i++) {
++        t_dst_keep->nb[i] = t_dst->nb[i];
++    }
++    t_dst_keep->buffer = t_dst->buffer;
++    t_dst_keep->data   = t_dst->data;
++
+     ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+     t_red->op     = GGML_OP_ADD;
+-    t_red->src[0] = t_dst;
++    t_red->src[0] = t_dst_keep;
+     t_red->src[1] = t_peer;
+     t_red->buffer = t_dst->buffer;
+     t_red->data   = t_dst->data;
+@@ -2681,6 +2738,7 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+     } else {
+         compute_nodes(t_red, nullptr);
+     }
++    state.pending_ctx = std::move(ctx_ptr);
+     return true;
+ }
+ 
+-- 
+2.56.1
+
