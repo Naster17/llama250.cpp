@@ -1,0 +1,283 @@
+From 3a3fa4c9807c5c8309ec9538ba027f11443b3d88 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Sat, 19 Dec 2026 21:38:04 +0100
+Subject: [PATCH 11/11] rpc : age out cached server graphs to bound worker
+ memory
+
+The RPC server graph cache only evicted at GRAPH_CACHE_MAX, so graphs not reused for a long time accumulated and grew worker RSS (~40 MiB/min on Qwen4 at 131k). Track per-device graph-command sequence and last-used time on both client and server; evict entries older than GRAPH_CACHE_MAX_AGE (1024 commands), retire evicted graphs until the next backend sync, and fall back to oldest-first eviction at the size cap. Bump the RPC minor version and require an exact minor match so both sides share the eviction policy. Fixes the server side of issue #34917.
+---
+ ggml/include/ggml-rpc.h         |   2 +-
+ ggml/src/ggml-rpc/ggml-rpc.cpp  | 118 +++++++++++++++++++++++++++-----
+ tests/test-rpc-multi-server.cpp |  23 +++++--
+ 3 files changed, 119 insertions(+), 24 deletions(-)
+
+diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
+index fd97b3a87..7eb5e7bc6 100644
+--- a/ggml/include/ggml-rpc.h
++++ b/ggml/include/ggml-rpc.h
+@@ -7,7 +7,7 @@ extern "C" {
+ #endif
+ 
+ #define RPC_PROTO_MAJOR_VERSION    12
+-#define RPC_PROTO_MINOR_VERSION    0
++#define RPC_PROTO_MINOR_VERSION    1
+ #define RPC_PROTO_PATCH_VERSION    0
+ 
+ #ifdef  __cplusplus
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index ed59fa82e..ae0e31494 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -125,9 +125,22 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
+ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+ 
+ // Maximum number of graphs cached per device; client and server must use the same value
+-// so that both sides clear their caches at the same point in the message stream
++// so that both sides evict at the same point in the message stream
+ const size_t GRAPH_CACHE_MAX = 1024;
+ 
++// A cached graph is evicted after this many graph commands without being reused. Client
++// and server must use the same value and advance the same per-device sequence so both
++// sides keep the same uids.
++const uint64_t GRAPH_CACHE_MAX_AGE = 1024;
++
++// Retired graphs are kept alive until the backend is synchronized. Waiting for a batch of
++// them bounds memory without forcing a sync on every graph command.
++const size_t GRAPH_RETIRE_MAX = 64;
++
++static bool rpc_graph_is_stale(uint64_t now, uint64_t last_used) {
++    return now > last_used && now - last_used > GRAPH_CACHE_MAX_AGE;
++}
++
+ struct rpc_msg_hello_req {
+     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+ };
+@@ -599,7 +612,7 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, rpc_dispatch
+         return false;
+     }
+ 
+-    if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor > RPC_PROTO_MINOR_VERSION) {
++    if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor != RPC_PROTO_MINOR_VERSION) {
+         LOG_ERROR("RPC server version mismatch: %d.%d.%d\n",
+                        response.major, response.minor, response.patch);
+         return false;
+@@ -737,7 +750,34 @@ private:
+     };
+ 
+     std::mutex graph_mutex;
+-    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
++    // per-device graph command sequence and uid -> last used sequence
++    std::unordered_map<uint32_t, uint64_t> graph_seq;
++    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> graph_uids;
++
++    void prune_graph_cache(uint32_t device, uint64_t now) {
++        auto & uids = graph_uids[device];
++        for (auto it = uids.begin(); it != uids.end();) {
++            if (rpc_graph_is_stale(now, it->second)) {
++                it = uids.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++
++    void evict_oldest_graph(uint32_t device) {
++        auto & uids = graph_uids[device];
++        if (uids.empty()) {
++            return;
++        }
++        auto oldest = uids.begin();
++        for (auto it = uids.begin(); it != uids.end(); ++it) {
++            if (it->second < oldest->second) {
++                oldest = it;
++            }
++        }
++        uids.erase(oldest);
++    }
+ 
+     rpc_msg_queue queue;
+     socket_ptr    sock;
+@@ -1365,19 +1405,20 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
+ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) {
+     std::lock_guard<std::mutex> lock(graph_mutex);
+     GGML_ASSERT(cgraph->n_nodes > 0);
++    const uint64_t now = ++graph_seq[device];
++    prune_graph_cache(device, now);
+     auto & device_graph_uids = graph_uids[device];
+     bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
+     if (reuse) {
++        device_graph_uids[cgraph->uid] = now;
+         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
+     } else {
+         if (cgraph->uid != 0) {
+-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
+-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+-                        __func__, device, device_graph_uids.size());
+-                device_graph_uids.clear();
++            while (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
++                evict_oldest_graph(device);
+             }
+-            device_graph_uids.insert(cgraph->uid);
++            device_graph_uids[cgraph->uid] = now;
+         }
+         rpc_writer writer = serialize_graph(device, cgraph, this);
+         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
+@@ -1629,6 +1670,7 @@ public:
+     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
+         : backends(std::move(all_backends)), cache_dir(cache_dir) {
+         stored_graphs.resize(backends.size());
++        graph_seq.assign(backends.size(), 0);
+         comm_states.resize(backends.size());
+         ggml_init_params params {
+             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
+@@ -1667,7 +1709,8 @@ public:
+ 
+     struct stored_graph {
+         std::vector<uint8_t>   buffer;
+-        ggml_cgraph          * graph;
++        ggml_cgraph          * graph = nullptr;
++        uint64_t               last_used = 0;
+     };
+ 
+ private:
+@@ -1682,6 +1725,37 @@ private:
+         return buffers.find(buffer) != buffers.end() ? buffer : nullptr;
+     }
+     void sync_all_backends();
++    void retire_graph(stored_graph && sg) {
++        if (pending_graphs.size() >= GRAPH_RETIRE_MAX) {
++            sync_all_backends();
++        }
++        pending_graphs.emplace_back(std::move(sg));
++    }
++    void prune_graph_cache(uint32_t device, uint64_t now) {
++        auto & sgs = stored_graphs[device];
++        for (auto it = sgs.begin(); it != sgs.end();) {
++            if (rpc_graph_is_stale(now, it->second.last_used)) {
++                retire_graph(std::move(it->second));
++                it = sgs.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    void evict_oldest_graph(uint32_t device) {
++        auto & sgs = stored_graphs[device];
++        if (sgs.empty()) {
++            return;
++        }
++        auto oldest = sgs.begin();
++        for (auto it = sgs.begin(); it != sgs.end(); ++it) {
++            if (it->second.last_used < oldest->second.last_used) {
++                oldest = it;
++            }
++        }
++        retire_graph(std::move(oldest->second));
++        sgs.erase(oldest);
++    }
+     void comm_free_device(uint32_t dev_id);
+     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
+     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
+@@ -1723,6 +1797,8 @@ private:
+     std::unordered_set<ggml_backend_buffer_t> buffers;
+     // computed graphs cached per backend, keyed by uid
+     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
++    // graph command sequence per backend, mirrored by the client
++    std::vector<uint64_t> graph_seq;
+     // graphs with uid == 0 are not cached, but their buffers must stay alive until the backends
+     // are synchronized: async backend work may still reference their tensors
+     std::vector<stored_graph> pending_graphs;
+@@ -2337,22 +2413,23 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+     const rpc_tensor * tensors = (const rpc_tensor *) tensor_data;
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
+ 
+-    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
+-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
+-        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+-                __func__, device, stored_graphs[device].size());
+-        // Cached graph buffers may still be referenced by async backend work.
+-        sync_all_backends();
+-        stored_graphs[device].clear();
+-    }
++    const uint64_t now = ++graph_seq[device];
++    prune_graph_cache(device, now);
+ 
++    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX / GRAPH_CACHE_MAX_AGE
+     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
+     stored_graph * sg_ptr;
+     if (uid != 0) {
+-        // Rebuilding a cached graph in place or growing its backing buffer would invalidate
+-        // tensors that the backend may still reference from an earlier async compute.
+         const bool existed = stored_graphs[device].find(uid) != stored_graphs[device].end();
++        if (!existed) {
++            while (stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
++                evict_oldest_graph(device);
++            }
++        }
+         sg_ptr = &stored_graphs[device][uid];
++        sg_ptr->last_used = now;
++        // Rebuilding a cached graph in place or growing its backing buffer would invalidate
++        // tensors that the backend may still reference from an earlier async compute.
+         const bool needs_sync = existed || (!sg_ptr->buffer.empty() && sg_ptr->buffer.size() < buf_size);
+         if (needs_sync) {
+             sync_all_backends();
+@@ -2422,11 +2499,14 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+     if (device >= backends.size()) {
+         return false;
+     }
++    const uint64_t now = ++graph_seq[device];
++    prune_graph_cache(device, now);
+     auto it = stored_graphs[device].find(request.uid);
+     if (it == stored_graphs[device].end() || it->second.graph == nullptr) {
+         LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " not found\n", __func__, device, request.uid);
+         return false;
+     }
++    it->second.last_used = now;
+     ggml_cgraph * graph = it->second.graph;
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
+     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+diff --git a/tests/test-rpc-multi-server.cpp b/tests/test-rpc-multi-server.cpp
+index 49d9e0695..c14f9462a 100644
+--- a/tests/test-rpc-multi-server.cpp
++++ b/tests/test-rpc-multi-server.cpp
+@@ -160,10 +160,10 @@ int main(int argc, char ** argv) {
+             GGML_ASSERT(result[i] == data_a[i] + data_b2[i]);
+         }
+ 
+-        // The server and the client must also agree on the number of cached graphs after a buffer is freed:
+-        // both evict all of their graphs when GRAPH_CACHE_MAX (1024) is reached. Cache graphs, free a buffer,
+-        // cache graph X and enough other graphs to reach the limit only with the graphs from before the free.
+-        // The server must not drop X while the client still counts it as cached.
++        // The server and the client must agree on the set of cached graphs after a buffer is freed and
++        // when the cache reaches its size limit. Cache graphs, free a buffer, cache graph X and enough
++        // other graphs to reach GRAPH_CACHE_MAX (1024) only with the graphs from before the free. The
++        // server must not drop X while the client still counts it as cached (oldest-first eviction).
+         for (int i = 0; i < 600; i++) {
+             graph_add->uid = 0x10000 + i;
+             GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
+@@ -194,6 +194,21 @@ int main(int argc, char ** argv) {
+             GGML_ASSERT(result[i] == data_a[i] + data_b3[i]);
+         }
+ 
++        // A graph idle for longer than GRAPH_CACHE_MAX_AGE graph commands is evicted on both
++        // sides. Reusing it must resend the full graph instead of asking for a recompute.
++        for (int i = 0; i < 1100; i++) {
++            graph_add->uid = 0x40000 + i;
++            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
++        }
++        const float data_b4[4] = { -1.0f, -2.0f, -3.0f, -4.0f };
++        ggml_backend_tensor_set(b, data_b4, 0, sizeof(data_b4));
++        graph_add->uid = uid_x;
++        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_add) == GGML_STATUS_SUCCESS);
++        ggml_backend_tensor_get(c, result, 0, sizeof(result));
++        for (int i = 0; i < 4; i++) {
++            GGML_ASSERT(result[i] == data_a[i] + data_b4[i]);
++        }
++
+         ggml_backend_buffer_free(buffer_graph);
+         ggml_free(ctx_graph);
+     }
+-- 
+2.56.1
+

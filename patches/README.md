@@ -7,7 +7,7 @@ Patches applied on top of upstream llama.cpp
 - Apply to a clean upstream checkout in numeric order:
 
 ```sh
-git am /path/to/llama250.cpp/patches/000*.patch
+git am /path/to/llama250.cpp/patches/00*.patch
 ```
 
 The source tree in this repository already has all patches applied.
@@ -23,3 +23,5 @@ The source tree in this repository already has all patches applied.
 | 0007 | `0007-kv-cache-simplify-swa-cache-types.patch` | `common/arg.cpp`, `common/common.cpp`, `common/common.h`, `examples/training/finetune.cpp`, `include/llama.h`, `src/llama-context.cpp`, `src/llama-kv-cache-*.cpp`, `src/llama-model.*`, `src/models/*.cpp`, `tests/llama-context/*`, `tools/*/README.md` | Resolve default SWA cache types once in `llama_init_from_model()`, validate block size per layer, support DSA iSWA caches, ignore SWA types on models without SWA layers, and add coverage. From upstream PR #35154. |
 | 0008 | `0008-kv-cache-support-swa-cache-types-deepseek-v4.1.patch` | `docs/multi-gpu.md`, `src/llama-kv-cache-dsv4.*`, `src/models/deepseek4.cpp`, `tests/llama-context/cases-kv.cpp`, `tests/test-kv-cache.cpp` | Support SWA cache types with DeepSeek V4.1, extend K/V mismatch tests, and document the new flags. From upstream PR #35154. |
 | 0009 | `0009-vulkan-enable-scalar-FA-shmem-staging-on-AMD-RDNA-UMA.patch` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Enable shared-memory K/V staging in the scalar flash-attention path on AMD RDNA UMA devices (BC-250 / gfx1013), leaving the NVIDIA gate, GCN, and coopmat paths unchanged. Based on issue #25207 and PR #28507. |
+| 0010 | `0010-vulkan-skip-dequant-cache-on-AMD-RDNA1.patch` | `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Skip the `dequant_cache` whole-cache F16 conversion on AMD RDNA1 scalar flash attention, where it regressed Qwen4 prefill by 4-9% at 16k-128k and grew `prealloc_x`. Based on issue #34753. |
+| 0011 | `0011-rpc-age-out-cached-server-graphs.patch` | `ggml/include/ggml-rpc.h`, `ggml/src/ggml-rpc/ggml-rpc.cpp`, `tests/test-rpc-multi-server.cpp` | Track graph-command sequence and last use on both RPC client and server, evict cached graphs idle for more than 1024 commands, retire evicted graphs until the next backend sync, and evict oldest-first at the size cap. Bumps RPC minor version to 1 with an exact minor check so both sides share the eviction policy. Based on issue #34917. |
