@@ -61,7 +61,7 @@ Hard rules:
 - Remotes:
   - `fork` = `https://github.com/Naster17/llama250.cpp.git`
   - `upstream` = `https://github.com/ggml-org/llama.cpp`
-- `master` = `ebaf84db3` (docs commit after it will move HEAD), pushed to `fork/master`.
+- `master` = `fb17f400e` (docs), code HEAD `ebaf84db3`, pushed to `fork/master`.
 - Recent commits:
   - `ebaf84db3` speculative : adapt DFlash draft length to recent acceptance
   - `6789713a1` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
@@ -77,7 +77,8 @@ Hard rules:
   `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
 - Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
   Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
-- Hosts `.104` and `.105` are at `ebaf84db3`; both rebuilt with `cmake --build build -j8` rc=0.
+- Hosts `.104` and `.105` are at `fb17f400e` (docs; binaries built from `ebaf84db3`); both
+  built with `cmake --build build -j8` rc=0.
 - `ggml-rpc-server` on `.105:50052` was restarted from the new binary with `-c` (local weight
   cache). No `llama-server` is left running on `.104`.
 - `patches/` now contains 0001-0019; clean `git am patches/00*.patch` on `8f3abefc7` passed.
@@ -539,7 +540,7 @@ Use these for comparing future A/Bs. All numbers are historical unless marked.
 - Clean `git am patches/00*.patch` on `8f3abefc7` in `/tmp/opencode/llama-verify-all`:
   **AM_RC=0** for all 19 patches (new commits `ebaf84db3` etc. replayed).
 - Builds on both hosts after the final commit: `cmake --build build -j8` rc=0; both at
-  `ebaf84db3`; `.105` RPC worker restarted from the new binary with `-c`.
+  `fb17f400e` (code `ebaf84db3`); `.105` RPC worker restarted from the new binary with `-c`.
 
 ---
 
