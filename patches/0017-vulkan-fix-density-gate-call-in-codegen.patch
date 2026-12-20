@@ -1,0 +1,29 @@
+From 9307c64c1c52400c558661b60c5fbc3c88adbab0 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Sun, 20 Dec 2026 00:51:01 +0100
+Subject: [PATCH] vulkan : fix density gate call in codegen
+
+Pass the Vulkan context to ggml_vk_use_mul_mat_vec_id and use the same gate while planning the MUL_MAT_ID epilogue.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
+index 25de43cce..83038907a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
+@@ -1374,9 +1374,9 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
+             return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+         case GGML_OP_MUL_MAT_ID:
+             if (plan) {
+-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
++                return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+             }
+-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
++            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+         case GGML_OP_UNARY:
+             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
+         case GGML_OP_ROPE:
+-- 
+2.56.1
+

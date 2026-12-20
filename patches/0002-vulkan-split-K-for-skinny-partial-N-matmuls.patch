@@ -1,0 +1,42 @@
+From 81bf166bf618e1ff18a6b35152420c9581ce9f83 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Thu, 17 Dec 2026 03:29:02 +0100
+Subject: [PATCH] vulkan : split K for skinny partial-N matmuls
+
+On RDNA1 devices without coopmat, a skinny output with a partial N tile can
+fill only about one wave. Split K once when the tile count does not cover
+the shader core count, hiding latency without re-reading the weights across
+more N tiles.
+
+Assisted-by: pi
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index dee7b3496..0898ec468 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -7527,6 +7527,19 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
+         }
+     }
+ 
++    // Skinny outputs with a partial N tile can fill only ~one wave on RDNA1 (no
++    // coopmat/large tile): split K once so all CUs have work to hide latency
++    // without re-reading the weight matrix across more N tiles.
++    if (split_k == 1 && !narrow_n && k >= 4096 && n >= 256 &&
++        m > pipeline->wg_denoms[0] && m % pipeline->wg_denoms[0] != 0 &&
++        ctx->device->shader_core_count != 0) {
++        const uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
++        const uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
++        if (m_tiles * n_tiles <= ctx->device->shader_core_count) {
++            split_k = 2;
++        }
++    }
++
+     // Each split starts on a 256-value boundary; keep the last split nonempty.
+     while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(uint64_t(k), split_k), 256) * (split_k - 1) >= k) {
+         --split_k;
+-- 
+2.56.1
+

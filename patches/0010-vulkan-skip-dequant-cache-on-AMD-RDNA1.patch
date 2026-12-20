@@ -1,0 +1,26 @@
+From 770bf0979267f798c85260b97d0b1cd8a53a61f2 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Sat, 19 Dec 2026 21:38:04 +0100
+Subject: [PATCH] vulkan : skip whole-cache dequantization in scalar FA on AMD
+ RDNA1
+
+dequant_cache regresses Qwen4 prefill on gfx1013 scalar FA (-4% to -9% at 16k-128k) and permanently grows prealloc_x by hundreds of MiB. Keep the dequantized-cache path for coopmat2/other devices and exclude AMD_RDNA1. Based on issue #34753.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2866b6020..8d6b745d6 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -11095,6 +11095,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+                                  (HSK % 8) == 0 && (HSV % 8) == 0);
+     // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
+     const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
++                               ctx->device->architecture != vk_device_architecture::AMD_RDNA1 &&
+                                (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
+     // rows per head in the f16 scratch
+     const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
+-- 
+2.56.1
+
