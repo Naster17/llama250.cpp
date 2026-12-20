@@ -81,7 +81,7 @@ Hard rules:
   built with `cmake --build build -j8` rc=0.
 - `ggml-rpc-server` on `.105:50052` was restarted from the new binary with `-c` (local weight
   cache). The Muse server is running on `.104:8080` with the tuned config below
-  (`n_max 3`, `p_min 0.1`, adaptive on, `-ts 450,550`, `LLAMA_DFLASH_DEV=1`).
+  (`n_max 3`, `p_min 0.1`, adaptive on, `-ts 430,570`, `-b 4096 -ub 512`, `LLAMA_DFLASH_DEV=1`).
 - `patches/` now contains 0001-0019; clean `git am patches/00*.patch` on `8f3abefc7` passed.
 
 ### Hosts
@@ -321,9 +321,41 @@ temp 1, adaptive on unless noted, `-ts 450,550`, `LLAMA_DFLASH_DEV=1`:**
 - No-spec control: text/code/reason **19.8-20.0 tg**. Spec is better for code/reason, roughly
   neutral for prose; keep spec for coding, consider no-spec only for prose.
 
-**Recommendation:** `--spec-draft-n-max 3 --spec-draft-p-min 0.1`, adaptive on, `-ts 450,550`,
-`LLAMA_DFLASH_DEV=1`; use `reasoning_effort=low` for code requests. This config is currently
-running on `.104:8080`.
+**Recommendation:** `--spec-draft-n-max 3 --spec-draft-p-min 0.1`, adaptive on, `-ts 430,570`,
+`-b 4096 -ub 512`, `LLAMA_DFLASH_DEV=1`; use `reasoning_effort=low` for code requests. This
+config is currently running on `.104:8080`.
+
+**PP follow-up (2026-12-20):** measured pp at 2.75k and 10.55k prompt tokens, max 48 output,
+low effort, same n3/p0.1:
+
+| config | pp 2.75k | pp 10.55k |
+|---|---:|---:|
+| `-b 4096 -ub 512 -ts 450,550` | 188.96 | 216.15 |
+| `-b 4096 -ub 1024 -ts 450,550` | 153.36 | 184.83 |
+| `-b 8192 -ub 1024 -ts 450,550` | 151.91 | 193.59 |
+| `-b 8192 -ub 512 -ts 450,550` | 189.02 | 222.02 |
+| `-b 4096 -ub 512 -ts 470,530` | 185.82 | 213.50 |
+| `-b 4096 -ub 512 -ts 430,570` | 188.94 | **225.34** |
+| `-b 8192 -ub 512 -ts 430,570` | 185.23 | **229.79** |
+| `-b 8192 -ub 512 -ts 470,530` | 186.71 | 220.17 |
+
+`-ub 1024` is clearly worse on this 1GbE layer split. `-ts 430,570` is best; `-b 8192` adds
+only ~2% over `-b 4096` at 10k but ~800 MiB extra RAM (after 65k prompt: only 1005 MiB
+available vs 1974 MiB at `-b 4096`). For 256k production keep `-b 4096`; b8192 reached 210 pp
+at 65k and stayed healthy, but tight. `-ub 1024` not used.
+
+**Real-prompt A/B n3 vs n5** (mean of 2 seeds, 512 output, low effort except reason xhigh,
+b8192/430): code_lru 24.62 vs 24.49, code_ts 22.76 vs 22.88, text_cap 21.56 vs 21.36,
+reason 22.98 vs 23.11 — a tie within noise. Keep `n_max 3` (fewer draft tokens, lower overhead).
+
+**Full-disable-on-low-acceptance heuristic: tested and reverted (negative).** An env-gated
+`LLAMA_DFLASH_ADAPTIVE_OFF` fraction was added to stop drafting when `acc_ema < ratio*n_max`
+and skip the block in base/DFlash2/DSpark `draft()`. At 0.60/0.55 it triggered after the first
+weak round and disabled even code (code tg 19.7-20.1 vs 24.9 with spec) because it never
+re-enabled. No-spec control on the same four real prompts is 19.95 tg across the board, while
+speculative is 21.1-24.9 — i.e. DFlash is not neutral on these prompts, so full disable would
+lose. Code reverted; no patch 0020. Do not add an acceptance threshold without a safe
+re-enable/cache-catchup design.
 
 **Original action list (for reference):**
 
@@ -612,7 +644,7 @@ GGML_VK_ALLOW_SYSMEM_FALLBACK=0 LLAMA_DFLASH_DEV=1 GGML_VK_MAX_NODES_PER_SUBMIT=
   -md <draft.gguf> \
   --spec-type draft-dflash2 --spec-draft-n-max 3 --spec-draft-p-min 0.1 \
   -ngl 99 -ngld 99 --spec-draft-device Vulkan0 -fit off --lazy-mode on -lm mmap \
-  --rpc 192.168.1.105:50052 -sm layer --device RPC0,Vulkan0 -ts 450,550 \
+  --rpc 192.168.1.105:50052 -sm layer --device RPC0,Vulkan0 -ts 430,570 \
   -t 8 -tb 8 --poll 50 -b 4096 -ub 512 \
   -ctk q8_0 -ctv q8_0 --cache-type-k-swa f16 --cache-type-v-swa f16 -fa on \
   -c 256000 -np 2 -kvu -ctxcp 16 -cms 8192 -cram 1024 \
@@ -722,6 +754,8 @@ Key upstream issues/PRs to revisit:
   patch series.
 - BF16 activations (`--act-type bf16` upstream PR #33975): CUDA/no-bf16 hardware, not now.
 - `--override-tensor token_embd.weight=Vulkan0` for Qwen4/Muse: only tied-Gemma issue.
+- Full-disable DFlash on low acceptance (adaptive off_ratio): tested, triggered too early and
+  cannot safely re-enable draft KV; spec beats no-spec on real prompts. Reverted.
 - `-bs` / backend sampling on Muse/BC-250: measured slower (11.59 vs 12.50 tg, 92.74 vs
   105.36 pp); do not enable.
 - Qwen4 PLE hot-row cache (#33976) on BC-250: neutral at 64k/128k; do not claim a win.
@@ -765,6 +799,20 @@ Key upstream issues/PRs to revisit:
 - Restored `.104:8080` with n3/p0.1, adaptive on, `-ts 450,550`, `LLAMA_DFLASH_DEV=1`; server is
   running. `.105` RPC worker unchanged.
 - No code changes this round; recommendation is flags + `reasoning_effort=low` for code.
+
+### 2026-12-20 — Muse pp tuning, n3/n5 real-prompt A/B, full-off experiment (negative)
+
+- Stopped the live Muse server and measured pp at 2.75k/10.55k tokens across `-b`, `-ub`, `-ts`.
+  Best production-safe: `-b 4096 -ub 512 -ts 430,570` (pp 189/225 vs 189/216 at 450,550);
+  `-ub 1024` regressed to 153/185; `-b 8192` gave 229 at 10k but ate ~800 MiB and left only
+  1005 MiB available after 65k, so b4096 kept.
+- Real-prompt A/B n3 vs n5 on 4 prompts x 2 seeds: tie (code 24.6 vs 24.5, TS 22.8 vs 22.9,
+  text 21.6 vs 21.4, reason 23.0 vs 23.1); keep n3.
+- Tested and reverted full-disable-on-low-acceptance code (`LLAMA_DFLASH_ADAPTIVE_OFF`):
+  early threshold disabled code and never re-enabled; spec also beats no-spec (19.95) on all
+  real prompts. No patch 0020; code back to `76f9c3f36`.
+- Final `.104:8080` server: n3/p0.1 adaptive on, `-ts 430,570`, `-b 4096 -ub 512`,
+  `LLAMA_DFLASH_DEV=1`; health ok, ~1974 MiB available at 256k.
 
 ### 2026-12-19 — roadmap items 4-8 (get_rows, PLE, adaptive DFlash, async upload, -bs, infra)
 
