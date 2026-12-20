@@ -1,12 +1,13 @@
 # FLOW.md — working memory, findings and ranked plan for llama250.cpp
 
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 Repository: `/home/nik/Documents/llama250.cpp` (`Naster17/llama250.cpp`, remote `fork`)
-Current tested commit: `83f646bb3` (`docs : export dequant-cache RDNA1 guard and RPC graph-cache age patches`;
-this FLOW.md is added in a docs-only commit on top — check `git log --oneline -1` for the exact
-current docs HEAD)
-Upstream base in `patches/README.md`: `8f3abefc738d5bd2a69160ec861281716094ece5`
-Hosts: `.104` (`bc250`) and `.105` (`bc500`), both at `83f646bb3`
+Current tested code commit: `a2e078863` (`speculative : expose DFlash adaptive EMA and allowance parameters`),
+replayed on upstream `ddf699022c3ad086134cb41aa1d6f0cea66c8996`; docs commit `81fbe08b5` updates
+patch exports for the sync. Check `git log --oneline -1` for the exact current docs/merge HEAD.
+Upstream base in `patches/README.md`: `ddf699022c3ad086134cb41aa1d6f0cea66c8996`
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from code `a2e078863` and reset to the
+final docs HEAD; binaries report `system_fingerprint` suffix `b4647-a2e078863`
 
 This file is the persistent work log / memory for the BC-250 llama.cpp work. Keep it in English
 (repository artifact rule). Append new findings and measurements under "Session log"; do not erase
@@ -61,28 +62,42 @@ Hard rules:
 - Remotes:
   - `fork` = `https://github.com/Naster17/llama250.cpp.git`
   - `upstream` = `https://github.com/ggml-org/llama.cpp`
-- `master` = `ed746480a` (docs), code HEAD `591b2faea` (patch 0020), pushed to `fork/master`.
-- Recent commits:
-  - `ebaf84db3` speculative : adapt DFlash draft length to recent acceptance
-  - `6789713a1` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
-  - `cee22d40d` vulkan : fix density gate call in codegen
-  - `21b2d6096` vulkan : use density gate for MUL_MAT_VEC_ID path
-  - `29f245306` llama : use MADV_POPULATE_READ on Linux to improve TTFT
-  - `26200de38` vulkan : write unpinned async uploads directly into host-visible buffers
-  - `8c5a268d4` vulkan: fix get_rows shader recipe types
-  - `b291e96f7` vulkan: faster get_rows for short rows
+- `master` was `2ce887385` before the 2026-12-20 sync; the sync merge commit follows it.
+- Sync branch `sync/upstream-ddf699022` = upstream `ddf699022` + replayed patches 0001-0020
+  (code `a2e078863`, docs `81fbe08b5`), then merged into `master` preserving the fork history.
+- Sync highlights: 39 upstream commits (`8f3abefc7..ddf699022`), including Vulkan fused MoE
+  expert kernels #33745, command-buffer capture/reuse #34011, device-lost graph failure #27183,
+  BF16 activations/dst #34878, DFlash draft-device feature-buffer check #35226. No upstream RPC
+  protocol changes; patched protocol remains major 12 minor 1.
+- Upstream #34878 removed the old BF16 `MUL_MAT_ID` rejection guard; patch 0016 conflict was
+  resolved by keeping upstream's new BF16 support and only retaining the density-gate changes.
+- Old code commits replaced in history by the replay on the new base:
+  - `a2e078863` speculative : expose DFlash adaptive EMA and allowance parameters
+  - `98f1feacd` speculative : adapt DFlash draft length to recent acceptance
+  - `9a5430e4a` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
+  - `9307c64c1` vulkan : fix density gate call in codegen
+  - `d595ff585` vulkan : use density gate for MUL_MAT_VEC_ID path
+  - `c32213e57` llama : use MADV_POPULATE_READ on Linux to improve TTFT
+  - `56ca8134c` vulkan : write unpinned async uploads directly into host-visible buffers
+  - `ea45fa882` vulkan: fix get_rows shader recipe types
+  - `d0ec61528` vulkan: faster get_rows for short rows
+  - `34876e09a` rpc : age out cached server graphs to bound worker memory
+  - `770bf0979` vulkan : skip whole-cache dequantization in scalar FA on AMD RDNA1
+  - `6ad5eb079` vulkan : enable scalar FA shmem staging on AMD RDNA UMA
 - Worktrees: `/home/nik/Documents/llama250.cpp` main; `/tmp/opencode/llama-verify-all` (clean
   replay of patches 0001-0020 on `8f3abefc7`), plus older prunable verification worktrees.
 - Branches: `master`; old `pr-35154`, `pr-35154-swa-cache`, `sparse-full-attn`,
   `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
 - Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
   Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
-- Hosts `.104` and `.105` are at `ed746480a` (docs; binaries built from `591b2faea`, patch 0020);
-  both built with `cmake --build build -j8` rc=0.
-- `ggml-rpc-server` on `.105:50052` (pid 31188) was restarted from the new binary with `-c`
-  (local weight cache). The Muse server is running on `.104:8080` with the tuned config below
-  (`n_max 3`, `p_min 0.1`, adaptive on, alpha 0.30/allowance 0.50, `-ts 430,570`,
-  `-b 4096 -ub 512`, `LLAMA_DFLASH_DEV=1`), health ok, ~2119 MiB available.
+- Hosts `.104` and `.105` were reset to the sync tree and rebuilt with `cmake --build build -j8`
+  rc=0 on both (2026-12-20); binaries are from code `a2e078863` (patch series on
+  upstream `ddf699022`). Running processes were not left by this sync; start `ggml-rpc-server`
+  on `.105` and `llama-server` on `.104` from `~/llama250.cpp/build/bin/` as needed.
+- `patches/` contains 0001-0020 re-exported against `ddf699022`; patch 0016 now only carries the
+  density-gate logic because upstream #34878 added BF16 `MUL_MAT_ID` support.
+- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 20 commits, tree
+  identical to the sync code commit.
 - `patches/` now contains 0001-0020; patch 0020 adds `LLAMA_DFLASH_EMA_ALPHA` /
   `LLAMA_DFLASH_ALLOWANCE` (defaults 0.3 / 0.5) for adaptive DFlash.
 
@@ -867,6 +882,31 @@ Key upstream issues/PRs to revisit:
 - Remaining: live worker RSS profile after patch 0011; isolated Qwen4 A/B for density gate and
   get_rows; TTM/NIC are hardware/ops only; older conditional experiments (split-K small-n,
   MMID tile tuning, RPC BF16 wire, MMV max_cols 10/12) not re-tested.
+
+### 2026-12-20 — upstream sync ddf699022 (39 commits) + patch replay and host builds
+
+- Fetched upstream `8f3abefc7..ddf699022` (39 commits). Replayed patches 0001-0020 on
+  `ddf699022`; 0001-0011, 0013-0015, 0017-0020 applied cleanly, 0012 needed 3-way context
+  adjustment, 0016 conflicted only on upstream-removed BF16 `MUL_MAT_ID` guard and was resolved
+  by keeping upstream BF16 support (the density-gate code is unchanged otherwise).
+- Re-exported all 20 patches; clean `git am patches/00*.patch` on `ddf699022` rc=0 and resulting
+  tree matches code commit `a2e078863`. `patches/README.md` base updated to `ddf699022...`.
+- Built both hosts from `a2e078863`: `cmake --build build -j8` rc=0 on `.104` and `.105`.
+  Binaries include upstream fused MoE expert kernels, command-buffer capture/reuse, device-lost
+  handling, BF16 activations/dst, and the existing BC-250 patches.
+- `.105` tests on the new build: `GET_ROWS` 273/273; `MUL_MAT_ID` 1780/1780 (upstream added
+  BF16 cases); `FLASH_ATTN_EXT -p hsk=256` 261/261; `MOE.*` fusion 781/781; `MUL_MAT_ID_FUSION`
+  14/14; `test-rpc-multi-server` (two temp workers on 50352/50353) rc=0; `test-llama-mmap`
+  7 tests / 493 assertions / 0 failures (1 skip).
+- Smoke tests from new binaries on temp ports 18085/50052 (no servers left running):
+  - Qwen4 Q4_K_S RPC+MoE+PLE+MTP, temp `-c 65536 -np 1`: 28 prompt / 28 output tokens,
+    response ok, draft acceptance 0.60, graphs reused 9.
+  - Muse Glimmer 1.5 Q4_K_XL + DFlash2, temp `-c 16384 -np 1`, SWA f16 + global q8_0, `-ts 430,570`,
+    adaptive on alpha 0.30/allowance 0.50: 158 prompt / 64 output, pp 41.55, tg 16.96,
+    draft acceptance 0.882 (45/51), log confirms `DFlash target features via device buffer`.
+- Production servers/workers were not left running by this sync; launch from the rebuilt
+  `~/llama250.cpp/build/bin/` on both hosts. Host HEAD reset to final docs commit; no perf A/B
+  against the old upstream base was run in this sync (smoke only).
 
 ### Earlier history (compressed)
 
