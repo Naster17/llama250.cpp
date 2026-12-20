@@ -80,7 +80,8 @@ Hard rules:
 - Hosts `.104` and `.105` are at `fb17f400e` (docs; binaries built from `ebaf84db3`); both
   built with `cmake --build build -j8` rc=0.
 - `ggml-rpc-server` on `.105:50052` was restarted from the new binary with `-c` (local weight
-  cache). No `llama-server` is left running on `.104`.
+  cache). The Muse server is running on `.104:8080` with the tuned config below
+  (`n_max 3`, `p_min 0.1`, adaptive on, `-ts 450,550`, `LLAMA_DFLASH_DEV=1`).
 - `patches/` now contains 0001-0019; clean `git am patches/00*.patch` on `8f3abefc7` passed.
 
 ### Hosts
@@ -294,7 +295,37 @@ P0 items are done. Items 1-12 are the remaining ranked opportunities.
 tiled path, which is slower for small batches. Muse DFlash `n_max 15` verifies 16 rows; `n_max 7`
 verifies 8 rows; `n_max 3` verifies 4 rows.
 
-**Action:** A/B on Muse with official sampling unchanged, reasoning and code prompts:
+**DONE (2026-12-20): measured on the live Muse Q4_K_XL + Q4_K_M draft, 384-token chat,
+temp 1, adaptive on unless noted, `-ts 450,550`, `LLAMA_DFLASH_DEV=1`:**
+
+| n_max / p_min | text tg | code tg | reason tg |
+|---|---:|---:|---:|
+| 7 / 0.5 (user baseline) | 16.09 | 20.86 | 21.51 |
+| 7 / 0.5, adaptive off | 13.82 | 18.65 | 20.42 |
+| 7 / 0.3 | 17.42 | 21.07 | 22.45 |
+| 7 / 0.1 | 17.54 | 21.67 | 22.55 |
+| 5 / 0.3 | 17.97 | 21.19 | 22.45 |
+| 5 / 0.1 | 18.23 | 21.94 | **23.28** |
+| 3 / 0.1 | **19.21** | 21.92 | 22.91 |
+| 2 / 0.0 | 19.19 | **22.04** | 22.46 |
+| 15 / 0.5 | 16.19 | 19.70 | 21.00 |
+
+- Adaptive is a real win: same n7/p0.5 goes 13.82/18.65/20.42 -> 16.09/20.86/21.51.
+- `p_min 0.1` and `n_max 3..5` beat the user's n7/p0.5 by **+10..19%** text and
+  **+5..8%** code/reason.
+- `-ts 400,600` and `500,500` were worse than `450,550` (n5/p0.3: 17.84/21.18/22.02 and
+  17.56/20.97/21.84).
+- `LLAMA_DFLASH_DEV=0` was identical to `1` with adaptive off (13.85 vs 13.82 text); keep `1`.
+- With `chat_template_kwargs.reasoning_effort=low`, code reached **24.66 tg** (n3/p0.1) and
+  text **20.73**, versus ~22-23 code with default xhigh.
+- No-spec control: text/code/reason **19.8-20.0 tg**. Spec is better for code/reason, roughly
+  neutral for prose; keep spec for coding, consider no-spec only for prose.
+
+**Recommendation:** `--spec-draft-n-max 3 --spec-draft-p-min 0.1`, adaptive on, `-ts 450,550`,
+`LLAMA_DFLASH_DEV=1`; use `reasoning_effort=low` for code requests. This config is currently
+running on `.104:8080`.
+
+**Original action list (for reference):**
 
 - `--spec-draft-n-max 7 --spec-draft-p-min 0.5`
 - `--spec-draft-n-max 3 --spec-draft-p-min 0.5`
@@ -576,12 +607,12 @@ launch script, reduce to 1024/2048 for memory headroom; check actual need.
 ### Muse 256k (main .104)
 
 ```sh
-GGML_VK_ALLOW_SYSMEM_FALLBACK=0 LLAMA_DFLASH_DEV=0 GGML_VK_MAX_NODES_PER_SUBMIT=500 \
+GGML_VK_ALLOW_SYSMEM_FALLBACK=0 LLAMA_DFLASH_DEV=1 GGML_VK_MAX_NODES_PER_SUBMIT=500 \
 ./build/bin/llama-server -m ~/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
   -md <draft.gguf> \
-  --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-p-min 0.5 \
-  -ngl 99 -ngld 99 -devd Vulkan0 -fit off --lazy-mode on -lm mmap \
-  --rpc 192.168.1.105:50052 -sm layer -ts 470,530 \
+  --spec-type draft-dflash2 --spec-draft-n-max 3 --spec-draft-p-min 0.1 \
+  -ngl 99 -ngld 99 --spec-draft-device Vulkan0 -fit off --lazy-mode on -lm mmap \
+  --rpc 192.168.1.105:50052 -sm layer --device RPC0,Vulkan0 -ts 450,550 \
   -t 8 -tb 8 --poll 50 -b 4096 -ub 512 \
   -ctk q8_0 -ctv q8_0 --cache-type-k-swa f16 --cache-type-v-swa f16 -fa on \
   -c 256000 -np 2 -kvu -ctxcp 16 -cms 8192 -cram 1024 \
@@ -597,15 +628,15 @@ GGML_VK_ALLOW_SYSMEM_FALLBACK=0 LLAMA_DFLASH_DEV=0 GGML_VK_MAX_NODES_PER_SUBMIT=
 Notes: `<draft.gguf>` is `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` and `<mmproj.gguf>` is
 `mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`; check `~/models/`, `~/models/dflash/` and
 `~/models/mmproj/` for the exact paths. If `-ts 550,450` is still in script, switch to `470,530`
-and confirm `-devd Vulkan0`. `--spec-draft-n-max 7 --spec-draft-p-min 0.5` is current
-recommended test; also try 3. Do not change official sampling unless explicitly comparing quality.
+and confirm `-devd Vulkan0`. `--spec-draft-n-max 3 --spec-draft-p-min 0.1` is the measured best for this setup; adaptive
+DFlash is on by default. Do not change official sampling unless explicitly comparing quality.
 
 ### Useful env / diagnostics
 
 - `GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=1` for per-op profiling.
 - `GGML_RPC_DEBUG=1` on peer/client for RPC graph behavior (verbose).
-- `LLAMA_QWEN4_PLE_CACHE=0` once PR #33976 is ported (not present yet).
-- `LLAMA_DFLASH_ADAPTIVE=0` once #34109 is implemented (not present yet).
+- `LLAMA_QWEN4_PLE_CACHE=0` disables the ported PLE hot-row cache (patch 0018).
+- `LLAMA_DFLASH_ADAPTIVE=0` disables adaptive DFlash (patch 0019).
 - Server `/props` and `/apply-template` are useful to verify template/sampling/reasoning.
 - `curl /health`, `/slots`, `/metrics` (if `--metrics`); collect `timings.predicted_ms`,
   `n_decoded`, acceptance counters.
@@ -720,6 +751,20 @@ Key upstream issues/PRs to revisit:
 - Verified clean `git am` on upstream `8f3abefc7`; built both hosts; ran RPC multi-server test
   (rc 0) and targeted FA 261/261; pushed `fork/master`; hosts reset to `83f646bb3`.
 - No servers left running. Not yet measured live Qwen4 pp/tg or worker RSS after fixes.
+
+### 2026-12-20 — Muse DFlash config sweep on the user's live setup
+
+- Stopped the user's `.104:8080` Muse server and ran a controlled matrix on port 18085 with the
+  same model/draft/256k/RPC layout: n_max 2/3/4/5/6/7/8/15, p_min 0.0/0.1/0.2/0.3/0.4/0.5/0.7,
+  adaptive on/off, `-ts 400,600` / `450,550` / `500,500`, `LLAMA_DFLASH_DEV=1/0`.
+- Adaptive on vs off (n7/p0.5): text 16.09 vs 13.82, code 20.86 vs 18.65, reason 21.51 vs 20.42.
+- Best balanced: **n3/p0.1** text 19.21, code 21.92, reason 22.91; **n5/p0.1** text 18.23,
+  code 21.94, reason 23.28; **n2/p0.0** text 19.19, code 22.04, reason 22.46.
+- `reasoning_effort=low` on code: 24.66 tg (n3/p0.1) vs ~22 with default xhigh. No-spec control
+  is 19.8-20.0 tg across text/code/reason.
+- Restored `.104:8080` with n3/p0.1, adaptive on, `-ts 450,550`, `LLAMA_DFLASH_DEV=1`; server is
+  running. `.105` RPC worker unchanged.
+- No code changes this round; recommendation is flags + `reasoning_effort=low` for code.
 
 ### 2026-12-19 — roadmap items 4-8 (get_rows, PLE, adaptive DFlash, async upload, -bs, infra)
 
