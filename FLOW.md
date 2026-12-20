@@ -61,7 +61,7 @@ Hard rules:
 - Remotes:
   - `fork` = `https://github.com/Naster17/llama250.cpp.git`
   - `upstream` = `https://github.com/ggml-org/llama.cpp`
-- `master` = `fb17f400e` (docs), code HEAD `ebaf84db3`, pushed to `fork/master`.
+- `master` = `ed746480a` (docs), code HEAD `591b2faea` (patch 0020), pushed to `fork/master`.
 - Recent commits:
   - `ebaf84db3` speculative : adapt DFlash draft length to recent acceptance
   - `6789713a1` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
@@ -77,11 +77,12 @@ Hard rules:
   `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
 - Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
   Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
-- Hosts `.104` and `.105` are at `fb17f400e` (docs; binaries built from `ebaf84db3`); both
-  built with `cmake --build build -j8` rc=0.
-- `ggml-rpc-server` on `.105:50052` was restarted from the new binary with `-c` (local weight
-  cache). The Muse server is running on `.104:8080` with the tuned config below
-  (`n_max 3`, `p_min 0.1`, adaptive on, `-ts 430,570`, `-b 4096 -ub 512`, `LLAMA_DFLASH_DEV=1`).
+- Hosts `.104` and `.105` are at `ed746480a` (docs; binaries built from `591b2faea`, patch 0020);
+  both built with `cmake --build build -j8` rc=0.
+- `ggml-rpc-server` on `.105:50052` (pid 31188) was restarted from the new binary with `-c`
+  (local weight cache). The Muse server is running on `.104:8080` with the tuned config below
+  (`n_max 3`, `p_min 0.1`, adaptive on, alpha 0.30/allowance 0.50, `-ts 430,570`,
+  `-b 4096 -ub 512`, `LLAMA_DFLASH_DEV=1`), health ok, ~2119 MiB available.
 - `patches/` now contains 0001-0020; patch 0020 adds `LLAMA_DFLASH_EMA_ALPHA` /
   `LLAMA_DFLASH_ALLOWANCE` (defaults 0.3 / 0.5) for adaptive DFlash.
 
@@ -830,7 +831,8 @@ Key upstream issues/PRs to revisit:
   (2089 vs 1974 MiB). `draft-dflash` identical to DFlash2; `draft-dspark` and
   `draft-lilicorr` load but draft_n=null, tg ~19.8 (no compatible draft metadata).
 - Final launch stays: n3/p0.1, adaptive on, `-b 4096 -ub 512 -ts 430,570`,
-  `LLAMA_DFLASH_DEV=1`; patch 0020 env knobs optional. Need restore final server after tests.
+  `LLAMA_DFLASH_DEV=1`; patch 0020 env knobs optional. Final server restored, `.105` worker
+  restarted, smoke request ok.
 
 ### 2026-12-20 — Muse pp tuning, n3/n5 real-prompt A/B, full-off experiment (negative)
 
@@ -842,7 +844,8 @@ Key upstream issues/PRs to revisit:
   text 21.6 vs 21.4, reason 23.0 vs 23.1); keep n3.
 - Tested and reverted full-disable-on-low-acceptance code (`LLAMA_DFLASH_ADAPTIVE_OFF`):
   early threshold disabled code and never re-enabled; spec also beats no-spec (19.95) on all
-  real prompts. No patch 0020; code back to `76f9c3f36`.
+  real prompts. No patch for the full-off experiment; code back to `fc1a7274c` at that point.
+  Patch 0020 is the separate adaptive EMA/allowance env tuning.
 - Final `.104:8080` server: n3/p0.1 adaptive on, `-ts 430,570`, `-b 4096 -ub 512`,
   `LLAMA_DFLASH_DEV=1`; health ok, ~1974 MiB available at 256k.
 
