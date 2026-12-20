@@ -1017,6 +1017,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // per-sequence draft length adapted from the recent acceptance (LLAMA_DFLASH_ADAPTIVE=0 disables)
     bool adaptive = true;
+    float adaptive_ema_alpha = 0.3f; // EMA weight of the latest round (LLAMA_DFLASH_EMA_ALPHA)
+    float adaptive_allowance = 0.5f; // extra draft tokens above the EMA (LLAMA_DFLASH_ALLOWANCE)
     std::vector<float>   acc_ema;       // EMA of accepted draft tokens per sequence
     std::vector<int32_t> n_draft_last;  // draft length submitted by the previous draft()
     std::vector<int32_t> n_draft_next;  // draft length for the next draft()
@@ -1113,8 +1115,23 @@ protected:
             acc_ema.assign(n_seq, (float) this->n_max);
             n_draft_last.assign(n_seq, 0);
             n_draft_next.assign(n_seq, this->n_max);
-            LOG_INF("%s: adaptive draft length %s (n_max=%d, n_min=%d)\n",
-                    __func__, adaptive ? "enabled" : "disabled", this->n_max, this->params.n_min);
+            const char * env_alpha = getenv("LLAMA_DFLASH_EMA_ALPHA");
+            if (env_alpha != nullptr) {
+                const float v = (float) std::atof(env_alpha);
+                if (std::isfinite(v) && v >= 0.01f && v <= 1.0f) {
+                    adaptive_ema_alpha = v;
+                }
+            }
+            const char * env_allow = getenv("LLAMA_DFLASH_ALLOWANCE");
+            if (env_allow != nullptr) {
+                const float v = (float) std::atof(env_allow);
+                if (std::isfinite(v) && v >= 0.0f && v <= 4.0f) {
+                    adaptive_allowance = v;
+                }
+            }
+            LOG_INF("%s: adaptive draft length %s (n_max=%d, n_min=%d, alpha=%.2f, allowance=%.2f)\n",
+                    __func__, adaptive ? "enabled" : "disabled", this->n_max, this->params.n_min,
+                    adaptive_ema_alpha, adaptive_allowance);
         }
 
         batch        = common_batch(ctx_dft);
@@ -1450,12 +1467,12 @@ public:
         // n_accepted counts the accepted draft tokens; it cannot exceed what this round submitted
         const int32_t submitted = n_draft_last[seq_id];
         const int32_t accepted  = std::min<int32_t>(n_accepted, submitted);
-        acc_ema[seq_id] = 0.7f*acc_ema[seq_id] + 0.3f*(float) accepted;
+        acc_ema[seq_id] = (1.0f - adaptive_ema_alpha)*acc_ema[seq_id] + adaptive_ema_alpha*(float) accepted;
 
         // round the EMA and leave a little room to grow; the clamp keeps the next block valid
         const int32_t n_lo = std::max(1, params.n_min);
         const int32_t n_hi = std::max(0, this->n_max);
-        int32_t next = (int32_t) std::lround(acc_ema[seq_id] + 0.5f);
+        int32_t next = (int32_t) std::lround(acc_ema[seq_id] + adaptive_allowance);
         n_draft_next[seq_id] = n_hi > 0 ? std::min(n_hi, std::max(n_lo, next)) : 0;
     }
 };
