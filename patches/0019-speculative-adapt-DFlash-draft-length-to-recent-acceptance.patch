@@ -1,8 +1,7 @@
-From ebaf84db34144ba782aefeb72d137508acc5b5b8 Mon Sep 17 00:00:00 2001
+From 98f1feacd80597a2dbb816be72047ed792a518b5 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 00:51:01 +0100
-Subject: [PATCH 8/8] speculative : adapt DFlash draft length to recent
- acceptance
+Subject: [PATCH] speculative : adapt DFlash draft length to recent acceptance
 
 Keep a per-sequence EMA of accepted draft tokens, submit the EMA rounded plus a small allowance on the next round, and clamp it to --spec-draft-n-min..--spec-draft-n-max. DFlash, DFlash2, DSpark and LiliCorr share the base. LLAMA_DFLASH_ADAPTIVE=0 restores the fixed block size.
 ---

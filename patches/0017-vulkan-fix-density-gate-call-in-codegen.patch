@@ -1,7 +1,7 @@
-From cee22d40d78707ed3b7c5a349bacc79f2771b665 Mon Sep 17 00:00:00 2001
+From 9307c64c1c52400c558661b60c5fbc3c88adbab0 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 00:51:01 +0100
-Subject: [PATCH 6/8] vulkan : fix density gate call in codegen
+Subject: [PATCH] vulkan : fix density gate call in codegen
 
 Pass the Vulkan context to ggml_vk_use_mul_mat_vec_id and use the same gate while planning the MUL_MAT_ID epilogue.
 ---
@@ -9,10 +9,10 @@ Pass the Vulkan context to ggml_vk_use_mul_mat_vec_id and use the same gate whil
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
-index e5160aad6..c9c4d27f9 100644
+index 25de43cce..83038907a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-codegen.cpp
-@@ -1372,9 +1372,9 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
+@@ -1374,9 +1374,9 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
              return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
          case GGML_OP_MUL_MAT_ID:
              if (plan) {

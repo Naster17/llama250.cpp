@@ -1,7 +1,7 @@
-From b291e96f7a1fe96e000d1307cd0f2f8745e3a204 Mon Sep 17 00:00:00 2001
+From d0ec615281eb4ac5c94c8b0ac15466a21500d26f Mon Sep 17 00:00:00 2001
 From: Jeff Bolz <jbolz@nvidia.com>
 Date: Fri, 11 Dec 2026 10:37:30 -0600
-Subject: [PATCH 1/8] vulkan: faster get_rows for short rows
+Subject: [PATCH] vulkan: faster get_rows for short rows
 
 get_rows ran 512 invocations along one row, so short rows left most of
 the workgroup idle. Each get_rows pipeline now also has a shape with 16
@@ -50,10 +50,10 @@ Assisted-by: Claude Opus 5.5
  6 files changed, 139 insertions(+), 87 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 2c04a2797..85f3d403c 100644
+index fa841cb61..8536969c4 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -930,8 +930,9 @@ struct vk_device_struct {
+@@ -984,8 +984,9 @@ struct vk_device_struct {
  
      vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
      vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -66,10 +66,10 @@ index 2c04a2797..85f3d403c 100644
      vk_pipeline pipeline_acc_f32;
      vk_pipeline pipeline_set_f32;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index c23367eab..85e04c66a 100644
+index 8d6b745d6..bcaecfe5b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -4029,67 +4029,68 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -4147,67 +4147,68 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
  #define FP8_NATIVE_DATA(NAME) (device->float8_native ? NAME ## _native_data : NAME ## _data)
      ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_F8_E4M3],   "dequant_f8_e4m3",   FP8_NATIVE_LEN(dequant_f8_e4m3),   FP8_NATIVE_DATA(dequant_f8_e4m3),   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
  
@@ -198,8 +198,8 @@ index c23367eab..85e04c66a 100644
 +
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
  
-     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
-@@ -11450,19 +11451,30 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
+     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, sizeof(vk_matmul_reduce_push_constants), {256 * 4, 1, 1}, {}, 1);
+@@ -12148,19 +12149,30 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
  vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
      switch (op) {
      case GGML_OP_GET_ROWS:
@@ -323,10 +323,10 @@ index 19af30ac9..ec3afa9c0 100644
  
      if (i00 >= p.ne00) {
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index d54b501ec..eb96b2e38 100644
+index 11ea2af32..7773ce9f2 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-@@ -519,12 +519,19 @@ void process_shaders() {
+@@ -570,12 +570,19 @@ void process_shaders() {
  
          shader = (tname == "f32" || tname == "f16" || tname == "bf16" || tname == "f8_e4m3") ? "get_rows.comp" : "get_rows_quant.comp";
  
@@ -350,7 +350,7 @@ index d54b501ec..eb96b2e38 100644
  
      string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});
 diff --git a/tests/test-backend-ops/other.cpp b/tests/test-backend-ops/other.cpp
-index 2c355c124..89dea3fec 100644
+index 1a427fa80..2a44ae98e 100644
 --- a/tests/test-backend-ops/other.cpp
 +++ b/tests/test-backend-ops/other.cpp
 @@ -4102,6 +4102,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
@@ -369,7 +369,7 @@ index 2c355c124..89dea3fec 100644
      test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
      test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
      for (int n : { 31, 33, 64, 128, 256 }) {
-@@ -5038,6 +5047,10 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -5045,6 +5054,10 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
      for (int r : {1, 2048}) {
          test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
      }

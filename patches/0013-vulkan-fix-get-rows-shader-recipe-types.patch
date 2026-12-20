@@ -1,7 +1,7 @@
-From 8c5a268d4df3dab39c0c5b91e981996556e0fa1d Mon Sep 17 00:00:00 2001
+From ea45fa8823c0ec97fec6df954350eef4441af405 Mon Sep 17 00:00:00 2001
 From: Jeff Bolz <jbolz@nvidia.com>
 Date: Sat, 19 Dec 2026 00:08:42 -0600
-Subject: [PATCH 2/8] vulkan: fix get_rows shader recipe types
+Subject: [PATCH] vulkan: fix get_rows shader recipe types
 
 Assisted-by: Codex
 ---
@@ -9,10 +9,10 @@ Assisted-by: Codex
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 85e04c66a..aef33562c 100644
+index bcaecfe5b..f1fe0ca1f 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -4034,9 +4034,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -4152,9 +4152,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
          ggml_type    type;
          const char * name;
          size_t       len;

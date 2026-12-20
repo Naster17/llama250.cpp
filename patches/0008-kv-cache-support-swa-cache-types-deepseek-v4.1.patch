@@ -1,7 +1,7 @@
-From 4e56d84cc96b9150c4f5e85c532de4d677cf0661 Mon Sep 17 00:00:00 2001
+From 2fa602adf673ee6ce328603a9cfc87368d7244b3 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:45:37 +0100
-Subject: [PATCH 8/8] kv-cache: support the SWA cache types with DeepSeek V4.1
+Subject: [PATCH] kv-cache: support the SWA cache types with DeepSeek V4.1
 
 The V4.1 graph casts the compressed KV to the type of the raw window, so
 the window can use the SWA types. DeepSeek V4 concatenates them as they
@@ -32,7 +32,7 @@ index 0d9eea7c2..0d7a15e3e 100644
  
  As for any CUDA program, the environment variable `CUDA_VISIBLE_DEVICES` can be used to control which GPUs to use for the CUDA backend: if you set it, llama.cpp only sees the specified GPUs. Use `--device` for selecting GPUs from among those visible to llama.cpp, this works for any backend.
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 2424a7c8b..89a5be55e 100644
+index 6d2ab085f..86d4a88dc 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
 @@ -1229,6 +1229,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
@@ -67,7 +67,7 @@ index c22ca1ab6..a41084727 100644
                           bool   offload,
                           bool   swa_full,
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index 081f6019e..aee4f32e5 100644
+index d7f883dfa..2f036a46d 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
 @@ -203,9 +203,14 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params

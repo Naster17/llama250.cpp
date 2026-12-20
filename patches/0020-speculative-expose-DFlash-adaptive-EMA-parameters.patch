@@ -1,4 +1,4 @@
-From 591b2faead2172ff208973c8e963a9b8c1d0d15e Mon Sep 17 00:00:00 2001
+From a2e07886363c4cea196e3299672c862e06befbf3 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 06:24:07 +0100
 Subject: [PATCH] speculative : expose DFlash adaptive EMA and allowance

@@ -1,8 +1,8 @@
-From 6789713a181ee292dc5872160c19567e60d5d44a Mon Sep 17 00:00:00 2001
+From 9a5430e4a2914750bc317c318688b349d5103441 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 00:51:01 +0100
-Subject: [PATCH 7/8] qwen4exp : cache hot PLE rows in RAM and upload
- dequantized embeddings
+Subject: [PATCH] qwen4exp : cache hot PLE rows in RAM and upload dequantized
+ embeddings
 
 Port of upstream PR #33976: host-dequantize lazy-mmap PLE rows, add an optional 4-way hot-row RAM cache, and upload the PLE input directly as F32 to avoid a cross-backend get_rows split. Disabled with LLAMA_QWEN4_PLE_CACHE=0.
 ---

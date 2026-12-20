@@ -1,7 +1,7 @@
-From 41220e33e8225aa40e5809ed5d15f3a53e7c0553 Mon Sep 17 00:00:00 2001
+From de98fdf112fe03076f2622528603d9c679815502 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:23:31 +0100
-Subject: [PATCH 7/8] kv-cache: simplify the SWA cache types
+Subject: [PATCH] kv-cache: simplify the SWA cache types
 
 Resolve the default SWA types once in llama_init_from_model() and check
 the block size of each layer against the type of its own cache. This
@@ -138,10 +138,10 @@ index b5b7760c9..9ece4a8c3 100644
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 40c0394ab..d171639e4 100644
+index 64291ca41..9693530fd 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -655,8 +655,7 @@ llama_context::llama_context(
+@@ -657,8 +657,7 @@ llama_context::llama_context(
          sched_reserve();
  
          if (!cparams.flash_attn) {
@@ -151,7 +151,7 @@ index 40c0394ab..d171639e4 100644
                  throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
              }
          }
-@@ -5146,21 +5145,32 @@ llama_context * llama_init_from_model(
+@@ -5162,21 +5161,32 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -194,7 +194,7 @@ index 40c0394ab..d171639e4 100644
      // Direct cache consumers do not use the shared attention scaling helpers.
      if (fp8_cache && (model->hparams.is_mla() ||
              model->arch == LLM_ARCH_DEEPSEEK32 ||
-@@ -5199,8 +5209,7 @@ llama_context * llama_init_from_model(
+@@ -5215,8 +5225,7 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -204,7 +204,7 @@ index 40c0394ab..d171639e4 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-@@ -5211,23 +5220,21 @@ llama_context * llama_init_from_model(
+@@ -5227,23 +5236,21 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -276,7 +276,7 @@ index 73fbaa7df..3018dfded 100644
                           bool   offload,
                           bool   swa_full,
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 8b5fe0c85..2424a7c8b 100644
+index 6e313d8b8..6d2ab085f 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
 @@ -1271,7 +1271,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
@@ -337,10 +337,10 @@ index 21ab352e8..6ba77536a 100644
  
      // note: the SWA cache is always padded to 256 for performance
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 878bd1c24..d5899b22a 100644
+index 53fb7ccbd..be1ab3133 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3092,52 +3092,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3094,52 +3094,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -394,7 +394,7 @@ index 878bd1c24..d5899b22a 100644
      if (llm_arch_is_recurrent(arch)) {
          return new llama_memory_recurrent(
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 73fed3d46..650e71d26 100644
+index 93d11dbfd..6ff0cc358 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -1080,8 +1080,6 @@ struct llama_model {
@@ -407,7 +407,7 @@ index 73fed3d46..650e71d26 100644
      // the default is a recurrent, hybrid or attention memory, with the layers from get_memory_layers()
      virtual llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index 6bc9b5577..081f6019e 100644
+index cb4570bef..d7f883dfa 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
 @@ -203,6 +203,11 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params

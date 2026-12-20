@@ -1,7 +1,7 @@
-From 29f2453068a67475750bb197c2d46e1559b5c173 Mon Sep 17 00:00:00 2001
+From c32213e57aa150f21bb6a6411011a73e1a65f7e4 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sat, 19 Dec 2026 22:03:16 +0100
-Subject: [PATCH 4/8] llama : use MADV_POPULATE_READ on Linux to improve TTFT
+Subject: [PATCH] llama : use MADV_POPULATE_READ on Linux to improve TTFT
 
 Use MADV_POPULATE_READ for host-mapped model ranges instead of MAP_POPULATE when ranges fit in available memory (10% margin). Implements upstream PR #34869 by Sanmai.
 ---
@@ -249,10 +249,10 @@ index 6f2645ead..faf39f228 100644
 +// memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 +size_t llama_mem_available();
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index d5899b22a..08dce5901 100644
+index be1ab3133..e6018e0ac 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1875,6 +1875,36 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+@@ -1877,6 +1877,36 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
      prec_policy.load(ml, *this);
  }
  
@@ -289,7 +289,7 @@ index d5899b22a..08dce5901 100644
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
-@@ -2063,6 +2093,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2065,6 +2095,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      //     across disjoint ranges of a file (see get_mapping_ranges)
      pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
  
@@ -299,7 +299,7 @@ index d5899b22a..08dce5901 100644
      for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
          ggml_backend_buffer_type_t buft = ctx_key.buft;
          ggml_context * ctx = ctx_ptr.get();
-@@ -2114,6 +2147,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2116,6 +2149,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                          throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                      }
                      bufs.emplace_back(buf);
@@ -310,7 +310,7 @@ index d5899b22a..08dce5901 100644
                  }
              }
          } else {
-@@ -2206,6 +2243,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2208,6 +2245,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
