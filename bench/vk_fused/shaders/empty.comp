@@ -1,0 +1,4 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+void main() { if (gl_GlobalInvocationID.x == 0xffffffffu) c[0] = 1.0; }

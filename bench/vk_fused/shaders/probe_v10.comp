@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#ifndef MODE
+#define MODE 0
+#endif
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint M; uint K; uint N; uint stride_b4; } pc;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= pc.M) return;
+    const uint g = lane >> 3;
+    const uint lw = lane >> 2;
+    const uint lsh = (lane & 3u) * 8u;
+    const uint nblocks = pc.K / 256u;
+    const uint qh_base = pc.M * nblocks * 32u;
+    const uint p_base = pc.M * nblocks * 40u;
+    const uint d_base = pc.M * nblocks * 44u;
+    uint acc = 0u;
+    for (uint ib = 0; ib < nblocks; ++ib) {
+#if MODE == 0 || MODE == 4
+        acc ^= w[row * nblocks * 32u + ib * 32u + lane];
+#endif
+#if MODE == 1 || MODE == 4
+        acc ^= w[qh_base + row * nblocks * 8u + ib * 8u + lw] >> lsh;
+#endif
+#if MODE == 2 || MODE == 4
+        acc ^= w[p_base + row * nblocks * 4u + ib * 4u + g];
+#endif
+#if MODE == 3 || MODE == 4
+        acc ^= w[d_base + row * nblocks + ib];
+#endif
+    }
+    float sum = subgroupAdd(float(acc & 0xFFFFu));
+    if (lane == 0u) c[row] = sum;
+}

@@ -54,6 +54,47 @@ code 16.5 tg; no-LoRA Q5 16.7-17.0 tg; profile 64k: `MUL_MAT` 192.5 s / 235.5 s 
 `FLASH_ATTN` 38.3 s (16%). First checkpoint = Q5_K scalar baseline + optimized kernel + CPU
 reference + llama.cpp comparison table.
 
+### Result (2026-12-21): standalone microbench built, measured, archived
+
+Sources and full numbers are now in `bench/vk_fused/` (`bench_vk.cpp`, `ggml_ref.cpp`,
+`shaders/*.comp`, `RESULTS.md`, `README.md`). Harness forces subgroup size 32 through
+`VK_EXT_subgroup_size_control` (RADV default on gfx1013 is 64); CPU Q5_K reference validates all
+kernels (`max_rel <= 4e-5`). Empty dispatch overhead is 0.017 ms; pure read of the 91 MB Q5_K
+weights is 0.211 ms (433 GB/s).
+
+| Kernel | Layout | n | Tensor reps | Single dispatch | vs ggml-vulkan |
+|---|---|---:|---:|---:|---:|
+| `ggml-vulkan` MUL_MAT | original | 1 | — | 0.284 ms | baseline |
+| `ggml-vulkan` MUL_MAT | original | 4 | — | 0.477 ms | baseline |
+| custom v3 | original 176 B | 1 | 0.302 ms | — | -6% |
+| custom v5 | qh repack 176 B | 1 | 0.274 ms | — | ~0% |
+| custom v6 | pair+qh repack 180 B | 1 | 0.274 ms | 0.313 ms | ~0% (reps) / -10% (single) |
+| custom v12 | stream+vector batch | 1 | 0.281 ms | — | ~0% |
+| **custom v6** | pair+qh repack 180 B | **4** | **0.329 ms** | **0.370 ms** | **+22% single (vs 0.477 ms)** |
+| custom v5 | qh repack 176 B | 4 | 0.389 ms | — | +12% |
+| custom v3 | original 176 B | 4 | 0.407 ms | — | +8% |
+
+Reference prefill unchanged: `m=19968 n=512 k=6656` 13.98 ms (~9.8 TFLOP/s, near BC-250 FP32
+peak), `m=6656 n=512 k=19968` 20.58 ms; no custom prefill GEMM attempted.
+
+Findings:
+- n=1 is already close to the practical gfx1013 limit: custom best 0.274 ms vs ggml ~0.28 ms
+  (~2% kernel win, not +15-20%). Probe kernels show the limiter is small per-block memory
+  transactions/latency (`qs`-only 0.263 ms, split streams 0.267 ms, vectorized stream 0.28 ms),
+  and once loads are vectorized the scalar unpack/cvt/FMA issue rate limits at ~0.27 ms.
+- **n=4 wins ~22%** with 4 rows x 4 tokens per wave (weights read once, activation/dot
+  factorized over the row batch) and the pair+qh repacked layout. This matches speculative
+  decode with `n_max=3` (1+3 target columns) used by Muse DFlash2.
+- **Gate decision:** do not replace general MUL_MAT/engine. The main n=1/prefill gate is not met;
+  the n=4 speculative-decode gate is met. Next: verify in a real Muse DFlash2 trace that target
+  `MUL_MAT` is predominantly n=4, then prototype the v6 repacked n=4 kernel behind an
+  env/BC-250 flag in `ggml-vulkan`; A/B `test-backend-ops` Q5_K + Muse tg. Memory cost of the
+  v6 layout is +2.3% (180 B vs 176 B/block, ~+0.45 GiB for Q5_K_XL); v5 qh-only repack stays at
+  176 B and gives ~+12%.
+- **Still open:** fused rank-1 LoRA microbench (previously measured ~8-10% end-to-end tg cost),
+  SWA/global FlashAttention microbench, QKV/gate+up fusion. These are next only after the n=4
+  decision.
+
 ---
 
 ## 1. Mission and hard constraints
@@ -1027,6 +1068,28 @@ Key upstream issues/PRs to revisit:
 - First execution step: standalone Vulkan C/C++ microbench for Q5_K scalar baseline vs tuned
   RDNA1 kernel, CPU reference, then LoRA fused variant; compare with ggml-vulkan on
   `m=19968 n=512 k=6656`, `m=6656 n=512 k=19968`, and decode n=1/n=4.
+
+### 2026-12-21 — standalone Q5_K Vulkan microbench results and gate decision
+
+- Built `/tmp/opencode/vk_fused` (now archived in repo `bench/vk_fused/`) with `bench_vk.cpp`,
+  `ggml_ref.cpp`, and experimental GLSL shaders `q5k_gemv_v1..v12.comp`, probes, bw/empty.
+- Fixed GLSL compile issues (uint ternary, SPIR-V 1.3 subgroup ops) and found RADV default
+  subgroup size is 64 on gfx1013; forcing 32 via `VK_EXT_subgroup_size_control` fixed all
+  validation errors.
+- Measured baseline `ggml-vulkan`: decode n=1 0.284 ms, decode n=4 0.477 ms; prefill up 13.98 ms,
+  down 20.58 ms. Pure weight read 0.211 ms (433 GB/s); empty dispatch 0.017 ms.
+- Best custom kernels: original-layout v3 (n1 0.302 ms, n4 0.407 ms), qh-only repack v5
+  (n1 0.274 ms, n4 0.389 ms), pair+qh 180 B v6 (n1 0.274 ms reps / 0.313 single, **n4 0.370
+  single vs ggml 0.477 = +22%**), vector stream v12 (n1 0.281 ms).
+- Weight-only probes explain the n1 wall: per-block `qs`-only 0.263 ms, global split streams
+  individually qs 0.190 / qh 0.116 / pairs 0.105 / dm 0.046, all 0.267 ms; small stream
+  transactions/latency, then scalar unpack/cvt/FMA issue at ~0.27 ms. Vectorizing streams
+  (v8/v12) does not beat v6 for n1.
+- Gate: n=1/prefill NOT met -> do not replace engine or general MUL_MAT. n=4 meets (+15-20%)
+  and corresponds to DFlash2 target batch with `n_max=3`; next step is real trace verification
+  and optional `ggml-vulkan` n=4 prototype behind env flag. LoRA fusion is still open.
+- Committed microbench sources + `RESULTS.md` + `README.md`; no llama.cpp code change, hosts
+  unchanged (already at docs HEAD `4d964c2f0` code `0752219ac`).
 
 ### Earlier history (compressed)
 

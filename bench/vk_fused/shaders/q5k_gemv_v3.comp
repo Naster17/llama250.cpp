@@ -1,0 +1,115 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#ifndef N_TOK
+#define N_TOK 1
+#endif
+#ifndef ROWS
+#define ROWS 4
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint N;
+    uint stride_b; // unused (float units, kept for compat)
+} pc;
+
+struct Q5KBlock {
+    uint dm;
+    uint scales[3];
+    uint qh[8];
+    uint qs[32];
+};
+
+layout(std430, binding = 0) readonly buffer W { Q5KBlock w[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * ROWS;
+    if (row0 >= pc.M) return;
+
+    const uint nblocks = pc.K / 256u;
+    const uint wbase = row0 * nblocks;
+    const uint lw = lane >> 2;
+    const uint ls = (lane & 3u) * 8u;
+
+    float acc[ROWS][N_TOK];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) acc[r][t] = 0.0f;
+
+    for (uint ib = 0; ib < nblocks; ++ib) {
+        const uint kbase = ib * 256u + lane;
+        float a0[N_TOK], a1[N_TOK], a2[N_TOK], a3[N_TOK], a4[N_TOK], a5[N_TOK], a6[N_TOK], a7[N_TOK];
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            const uint base = t * pc.K + kbase;
+            a0[t] = b[base + 0u * 32u];
+            a1[t] = b[base + 1u * 32u];
+            a2[t] = b[base + 2u * 32u];
+            a3[t] = b[base + 3u * 32u];
+            a4[t] = b[base + 4u * 32u];
+            a5[t] = b[base + 5u * 32u];
+            a6[t] = b[base + 6u * 32u];
+            a7[t] = b[base + 7u * 32u];
+        }
+
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const uint wi = wbase + uint(r) * nblocks + ib;
+            const vec2 dm = unpackHalf2x16(w[wi].dm);
+            const float d = dm.x;
+            const float dmin = dm.y;
+            const uint c0 = w[wi].scales[0];
+            const uint c1 = w[wi].scales[1];
+            const uint c2 = w[wi].scales[2];
+            const uint qh = (w[wi].qh[lw] >> ls) & 255u;
+            const uint q0 = (w[wi].qs[0  + lw] >> ls) & 255u;
+            const uint q1 = (w[wi].qs[8  + lw] >> ls) & 255u;
+            const uint q2 = (w[wi].qs[16 + lw] >> ls) & 255u;
+            const uint q3 = (w[wi].qs[24 + lw] >> ls) & 255u;
+
+            const uint r0 = c0 & 255u, r1 = (c0 >> 8) & 255u, r2 = (c0 >> 16) & 255u, r3 = (c0 >> 24) & 255u;
+            const uint r4 = c1 & 255u, r5 = (c1 >> 8) & 255u, r6 = (c1 >> 16) & 255u, r7 = (c1 >> 24) & 255u;
+            const uint r8 = c2 & 255u, r9 = (c2 >> 8) & 255u, r10 = (c2 >> 16) & 255u, r11 = (c2 >> 24) & 255u;
+
+            float wv[8];
+            wv[0] = fma(d * float(r0 & 63u), float((q0 & 15u) | ((qh & 1u) << 4)), -dmin * float(r4 & 63u));
+            wv[1] = fma(d * float(r1 & 63u), float((q0 >> 4) | ((qh & 2u) << 3)), -dmin * float(r5 & 63u));
+            wv[2] = fma(d * float(r2 & 63u), float((q1 & 15u) | ((qh & 4u) << 2)), -dmin * float(r6 & 63u));
+            wv[3] = fma(d * float(r3 & 63u), float((q1 >> 4) | ((qh & 8u) << 1)), -dmin * float(r7 & 63u));
+            wv[4] = fma(d * float((r8 & 15u) | ((r0 >> 6) << 4)), float((q2 & 15u) | (qh & 16u)), -dmin * float((r8 >> 4) | ((r4 >> 6) << 4)));
+            wv[5] = fma(d * float((r9 & 15u) | ((r1 >> 6) << 4)), float((q2 >> 4) | ((qh & 32u) >> 1)), -dmin * float((r9 >> 4) | ((r5 >> 6) << 4)));
+            wv[6] = fma(d * float((r10 & 15u) | ((r2 >> 6) << 4)), float((q3 & 15u) | ((qh & 64u) >> 2)), -dmin * float((r10 >> 4) | ((r6 >> 6) << 4)));
+            wv[7] = fma(d * float((r11 & 15u) | ((r3 >> 6) << 4)), float((q3 >> 4) | ((qh & 128u) >> 3)), -dmin * float((r11 >> 4) | ((r7 >> 6) << 4)));
+
+            #pragma unroll
+            for (int t = 0; t < N_TOK; ++t) {
+                float s = 0.0f;
+                s = fma(wv[0], a0[t], s); s = fma(wv[1], a1[t], s);
+                s = fma(wv[2], a2[t], s); s = fma(wv[3], a3[t], s);
+                s = fma(wv[4], a4[t], s); s = fma(wv[5], a5[t], s);
+                s = fma(wv[6], a6[t], s); s = fma(wv[7], a7[t], s);
+                acc[r][t] += s;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            float sum = subgroupAdd(acc[r][t]);
+            const uint row = row0 + uint(r);
+            if (row < pc.M && lane == 0u) c[t * pc.M + row] = sum;
+        }
+    }
+}

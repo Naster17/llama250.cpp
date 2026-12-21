@@ -1,0 +1,33 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint M; uint K; uint N; uint stride_b4; } pc;
+layout(std430, binding = 0) readonly buffer WN { uvec4 nib4[]; };
+layout(std430, binding = 1) readonly buffer WU { uint words[]; };
+layout(std430, binding = 2) readonly buffer WP { uint16_t pairs16[]; };
+layout(std430, binding = 3) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 4) writeonly buffer C { float c[]; };
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint rlane = lane >> 3;
+    const uint sub = lane & 7u;
+    const uint row = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 4u + rlane;
+    const uint nblocks = pc.K / 256u;
+    const uint row_stride = ((nblocks * 180u + 15u) / 16u) * 16u;
+    const uint roww4 = row * (row_stride / 16u);
+    const uint roww = row * (row_stride / 4u);
+    const uint rowh = row * (row_stride / 2u);
+    uint acc = 0u;
+    for (uint ib = 0; ib < nblocks; ++ib) {
+        uvec4 nib = nib4[roww4 + ib * 8u + sub];
+        acc ^= nib.x ^ nib.y ^ nib.z ^ nib.w;
+        acc ^= words[roww + nblocks * 32u + ib * 8u + sub];
+        acc ^= uint(pairs16[rowh + nblocks * 80u + ib * 8u + sub]);
+        acc ^= words[roww + nblocks * 44u + ib];
+    }
+    float sum = subgroupAdd(float(acc & 0xFFFFu));
+    if (lane == 0u && row < pc.M) c[row] = sum;
+}

@@ -1,0 +1,180 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#ifndef N_TOK
+#define N_TOK 1
+#endif
+#ifndef ROWS
+#define ROWS 1
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint N;
+    uint stride_b4;
+} pc;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer WU { uint w[]; };
+layout(std430, binding = 3) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 4) writeonly buffer C { float c[]; };
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * ROWS;
+    if (row0 >= pc.M) return;
+
+    const uint g = lane >> 3;
+    const uint li = lane & 7u;
+    const uint sub_e = g * 2u;
+    const uint nblocks = pc.K / 256u;
+    const uint nb4 = nblocks >> 2;
+    const uint row_stride = ((nblocks * 180u + 15u) / 16u) * 16u;
+    const uint lw = lane >> 2;
+    const uint lsh = (lane & 3u) * 8u;
+    const uint a4_e = sub_e * 8u + li;
+    const uint a4_o = (sub_e + 1u) * 8u + li;
+
+    float acc[ROWS][N_TOK];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) acc[r][t] = 0.0f;
+
+    const uint qh_tail_wbase = nb4 * 32u + (lane >> 1);
+    const uint qh_tail_shift = (lane & 1u) * 16u;
+    const uint pair_tail_wbase = nb4 * 16u + g * 2u;
+
+    // process batches of 4 blocks
+    for (uint b = 0; b < nb4; ++b) {
+        // activation chunks for 4 blocks (loaded once, shared across rows)
+        vec4 ae[4][N_TOK], ao[4][N_TOK];
+        float se_a[4][N_TOK], so_a[4][N_TOK];
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint ib = b * 4u + uint(t);
+            const uint a4_base = ib * 64u;
+            #pragma unroll
+            for (int tk = 0; tk < N_TOK; ++tk) {
+                ae[t][tk] = b4[tk * pc.stride_b4 + a4_base + a4_e];
+                ao[t][tk] = b4[tk * pc.stride_b4 + a4_base + a4_o];
+                se_a[t][tk] = ae[t][tk].x + ae[t][tk].y + ae[t][tk].z + ae[t][tk].w;
+                so_a[t][tk] = ao[t][tk].x + ao[t][tk].y + ao[t][tk].z + ao[t][tk].w;
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const uint row = row0 + uint(r);
+            const uint row_w = row * (row_stride / 4u);
+            const uint row_u4 = row * (row_stride / 16u);
+            const uvec4 qs4 = w4[row_u4 + b * 32u + lane];
+            const uint qh4 = w[row_w + nblocks * 32u + b * 32u + lane];
+            const uvec4 pair4 = w4[row_u4 + nblocks * 10u + b * 4u + g];
+            const uvec4 dm4 = w4[row_u4 + nblocks * 11u + b];
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const uint qs = t == 0 ? qs4.x : (t == 1 ? qs4.y : (t == 2 ? qs4.z : qs4.w));
+                const uint qhb = (qh4 >> (t * 8u)) & 0xFFu;
+                const uint pw = t == 0 ? pair4.x : (t == 1 ? pair4.y : (t == 2 ? pair4.z : pair4.w));
+                const uint dmw = t == 0 ? dm4.x : (t == 1 ? dm4.y : (t == 2 ? dm4.z : dm4.w));
+                const vec2 dm = unpackHalf2x16(dmw);
+                const float d = dm.x;
+                const float dmin = dm.y;
+                const float sc_e = float(pw & 63u);
+                const float mn_e = float((pw >> 6) & 63u);
+                const float sc_o = float((pw >> 16) & 63u);
+                const float mn_o = float((pw >> 22) & 63u);
+
+                const uint qhbyte = qhb;
+                const uint qlo_e = qs & 0x0F0F0F0Fu;
+                const uint qlo_o = (qs >> 4) & 0x0F0F0F0Fu;
+                const uint sp_e = ((qhbyte & 0x0Fu) * 0x00204081u) & 0x01010101u;
+                const uint sp_o = (((qhbyte >> 4) & 0x0Fu) * 0x00204081u) & 0x01010101u;
+                const vec4 qe = vec4(unpack8(qlo_e | (sp_e << 4)));
+                const vec4 qo = vec4(unpack8(qlo_o | (sp_o << 4)));
+                #pragma unroll
+                for (int tk = 0; tk < N_TOK; ++tk) {
+                    const float de = dot(qe, ae[t][tk]);
+                    const float d_o = dot(qo, ao[t][tk]);
+                    acc[r][tk] = fma(d, fma(sc_e, de, sc_o * d_o),
+                                     fma(-dmin, fma(mn_e, se_a[t][tk], mn_o * so_a[t][tk]), acc[r][tk]));
+                }
+            }
+        }
+    }
+    // tail: 2 blocks
+    const uint nbt = nblocks & 3u;
+    if (nbt == 2u) {
+        vec4 ae[2][N_TOK], ao[2][N_TOK];
+        float se_a[2][N_TOK], so_a[2][N_TOK];
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const uint ib = nb4 * 4u + uint(t);
+            const uint a4_base = ib * 64u;
+            #pragma unroll
+            for (int tk = 0; tk < N_TOK; ++tk) {
+                ae[t][tk] = b4[tk * pc.stride_b4 + a4_base + a4_e];
+                ao[t][tk] = b4[tk * pc.stride_b4 + a4_base + a4_o];
+                se_a[t][tk] = ae[t][tk].x + ae[t][tk].y + ae[t][tk].z + ae[t][tk].w;
+                so_a[t][tk] = ao[t][tk].x + ao[t][tk].y + ao[t][tk].z + ao[t][tk].w;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const uint row = row0 + uint(r);
+            const uint row_w = row * (row_stride / 4u);
+            const uint qs2_x = w[row_w + nb4 * 128u + lane * 2u];
+            const uint qs2_y = w[row_w + nb4 * 128u + lane * 2u + 1u];
+            const uint qh2 = (w[row_w + nblocks * 32u + qh_tail_wbase] >> qh_tail_shift) & 0xFFFFu;
+            const uint p2_x = w[row_w + nblocks * 40u + pair_tail_wbase];
+            const uint p2_y = w[row_w + nblocks * 40u + pair_tail_wbase + 1u];
+            const uint d2_x = w[row_w + nblocks * 44u + nb4 * 4u];
+            const uint d2_y = w[row_w + nblocks * 44u + nb4 * 4u + 1u];
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const uint qs = t == 0 ? qs2_x : qs2_y;
+                const uint qhbyte = (qh2 >> (t * 8u)) & 0xFFu;
+                const uint pw = t == 0 ? p2_x : p2_y;
+                const uint dmw = t == 0 ? d2_x : d2_y;
+                const vec2 dm = unpackHalf2x16(dmw);
+                const float d = dm.x;
+                const float dmin = dm.y;
+                const float sc_e = float(pw & 63u);
+                const float mn_e = float((pw >> 6) & 63u);
+                const float sc_o = float((pw >> 16) & 63u);
+                const float mn_o = float((pw >> 22) & 63u);
+                const uint qlo_e = qs & 0x0F0F0F0Fu;
+                const uint qlo_o = (qs >> 4) & 0x0F0F0F0Fu;
+                const uint sp_e = ((qhbyte & 0x0Fu) * 0x00204081u) & 0x01010101u;
+                const uint sp_o = (((qhbyte >> 4) & 0x0Fu) * 0x00204081u) & 0x01010101u;
+                const vec4 qe = vec4(unpack8(qlo_e | (sp_e << 4)));
+                const vec4 qo = vec4(unpack8(qlo_o | (sp_o << 4)));
+                #pragma unroll
+                for (int tk = 0; tk < N_TOK; ++tk) {
+                    const float de = dot(qe, ae[t][tk]);
+                    const float d_o = dot(qo, ao[t][tk]);
+                    acc[r][tk] = fma(d, fma(sc_e, de, sc_o * d_o),
+                                     fma(-dmin, fma(mn_e, se_a[t][tk], mn_o * so_a[t][tk]), acc[r][tk]));
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            float sum = subgroupAdd(acc[r][t]);
+            const uint row = row0 + uint(r);
+            if (row < pc.M && lane == 0u) c[t * pc.M + row] = sum;
+        }
+    }
+}

@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#ifndef N_TOK
+#define N_TOK 1
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint N;
+    uint stride_b;
+} pc;
+
+struct Q5KBlock {
+    uint dm;
+    uint scales[3];
+    uint qh[8];
+    uint qs[32];
+};
+
+layout(std430, binding = 0) readonly buffer W { Q5KBlock w[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+uint qbyte(uint word, uint idx) {
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint row = gl_WorkGroupID.x * 4u + sg;
+    if (row >= pc.M) {
+        return;
+    }
+
+    const uint nblocks = pc.K / 256u;
+    const uint wbase = row * nblocks;
+    float acc[N_TOK];
+    for (int t = 0; t < N_TOK; ++t) acc[t] = 0.0f;
+    const uint lane_word = lane >> 2;
+    const uint lane_shift = (lane & 3u) * 8u;
+
+    for (uint ib = 0; ib < nblocks; ++ib) {
+        const uint wi = wbase + ib;
+        const vec2 dm = unpackHalf2x16(w[wi].dm);
+        const float d = dm.x;
+        const float dmin = dm.y;
+        const uint qh = (w[wi].qh[lane_word] >> lane_shift) & 0xFFu;
+
+        #pragma unroll
+        for (uint sub = 0; sub < 8u; ++sub) {
+            uint sc, mn;
+            if (sub < 4u) {
+                uint s0 = w[wi].scales[sub >> 2];
+                uint s1 = w[wi].scales[(sub + 4u) >> 2];
+                sc = qbyte(s0, sub) & 63u;
+                mn = qbyte(s1, sub + 4u) & 63u;
+            } else {
+                uint s_a = w[wi].scales[(sub + 4u) >> 2];
+                uint s_b = w[wi].scales[(sub - 4u) >> 2];
+                uint s_c = w[wi].scales[sub >> 2];
+                sc = (qbyte(s_a, sub + 4u) & 15u) | ((qbyte(s_b, sub - 4u) >> 6) << 4);
+                mn = (qbyte(s_a, sub + 4u) >> 4) | ((qbyte(s_c, sub) >> 6) << 4);
+            }
+            const uint qword = w[wi].qs[(sub >> 1) * 8u + lane_word];
+            uint qs = (qword >> lane_shift) & 0xFFu;
+            uint q = ((sub & 1u) != 0u) ? (qs >> 4) : (qs & 15u);
+            if ((qh & (1u << sub)) != 0u) q |= 16u;
+            const float v = d * float(sc) * float(q) - dmin * float(mn);
+            const uint k = ib * 256u + sub * 32u + lane;
+            #if N_TOK == 1
+            acc[0] = fma(v, b[k], acc[0]);
+            #else
+            #pragma unroll
+            for (int t = 0; t < N_TOK; ++t) {
+                acc[t] = fma(v, b[t * pc.stride_b + k], acc[t]);
+            }
+            #endif
+        }
+    }
+
+    #if N_TOK == 1
+    float sum = subgroupAdd(acc[0]);
+    if (lane == 0u) c[row] = sum;
+    #else
+    #pragma unroll
+    for (int t = 0; t < N_TOK; ++t) {
+        float sum = subgroupAdd(acc[t]);
+        if (lane == 0u) c[t * pc.M + row] = sum;
+    }
+    #endif
+}

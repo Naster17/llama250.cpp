@@ -1,0 +1,102 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifndef N_TOK
+#define N_TOK 1
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint N;
+    uint stride_b4;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WN { uvec4 nib4[]; };
+layout(std430, binding = 1) readonly buffer WU { uint words[]; };
+layout(std430, binding = 2) readonly buffer WP { uint16_t pairs16[]; };
+layout(std430, binding = 3) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 4) writeonly buffer C { float c[]; };
+
+uint spread4(uint x) {
+    return (x * 0x00204081u) & 0x01010101u;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint rlane = lane >> 3;
+    const uint sub = lane & 7u;
+    const uint base_row = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 4u;
+    const uint row = base_row + rlane;
+    const uint nblocks = pc.K / 256u;
+    const uint row_stride = ((nblocks * 180u + 15u) / 16u) * 16u;
+    const uint row_b = row * row_stride;
+    const uint roww4 = row * (row_stride / 16u);
+    const uint roww = row * (row_stride / 4u);
+    const uint rowh = row * (row_stride / 2u);
+
+    float acc[N_TOK];
+    #pragma unroll
+    for (int t = 0; t < N_TOK; ++t) acc[t] = 0.0f;
+
+    for (uint ib = 0; ib < nblocks; ++ib) {
+        const uvec4 nib = nib4[roww4 + ib * 8u + sub];
+        const uint hbits = words[roww + nblocks * 32u + ib * 8u + sub];
+        const uint p16 = uint(pairs16[rowh + nblocks * 80u + ib * 8u + sub]);
+        const uint dmw = words[roww + nblocks * 44u + ib];
+        const vec2 dm = unpackHalf2x16(dmw);
+        const float d = dm.x;
+        const float dmin = dm.y;
+        const float sc = float(p16 & 63u);
+        const float mn = float((p16 >> 6) & 63u);
+        const float dsc = d * sc;
+        const float dmn = dmin * mn;
+
+        const uint a4_base = ib * 64u + sub * 8u;
+        vec4 qsum[N_TOK];
+        vec4 bsum[N_TOK];
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) { qsum[t] = vec4(0.0f); bsum[t] = vec4(0.0f); }
+
+        #pragma unroll
+        for (uint tw = 0; tw < 4u; ++tw) {
+            const uint w = tw == 0u ? nib.x : (tw == 1u ? nib.y : (tw == 2u ? nib.z : nib.w));
+            const uint hb = (hbits >> (tw * 8u)) & 0xFFu;
+            const uint lo_pack = (w & 0x0F0F0F0Fu) | (spread4(hb & 0x0Fu) << 4);
+            const uint hi_pack = ((w >> 4) & 0x0F0F0F0Fu) | (spread4((hb >> 4) & 0x0Fu) << 4);
+            const vec4 qlo = vec4(unpack8(lo_pack));
+            const vec4 qhi = vec4(unpack8(hi_pack));
+            #pragma unroll
+            for (int t = 0; t < N_TOK; ++t) {
+                const vec4 a0 = b4[t * pc.stride_b4 + a4_base + tw * 2u + 0u];
+                const vec4 a1 = b4[t * pc.stride_b4 + a4_base + tw * 2u + 1u];
+                qsum[t] = fma(qlo, a0, qsum[t]);
+                qsum[t] = fma(qhi, a1, qsum[t]);
+                bsum[t] += a0 + a1;
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < N_TOK; ++t) {
+            const float qd = qsum[t].x + qsum[t].y + qsum[t].z + qsum[t].w;
+            const float bd = bsum[t].x + bsum[t].y + bsum[t].z + bsum[t].w;
+            acc[t] += dsc * qd - dmn * bd;
+        }
+    }
+
+    // reduce across 8 lanes of same row (subgroups of 8 contiguous lanes)
+    #pragma unroll
+    for (int t = 0; t < N_TOK; ++t) {
+        float v = acc[t];
+        v += subgroupShuffleXor(v, 1u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 4u);
+        if (sub == 0u && row < pc.M) c[t * pc.M + row] = v;
+    }
+}

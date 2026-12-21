@@ -1,0 +1,33 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#ifndef ROWS
+#define ROWS 4
+#endif
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint M; uint K; uint N; uint stride_b4; } pc;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * ROWS;
+    if (row0 >= pc.M) return;
+    const uint g = lane >> 3;
+    const uint li = lane & 7u;
+    const uint sub_e = g * 2u;
+    const uint a4_e = sub_e * 8u + li;
+    const uint a4_o = (sub_e + 1u) * 8u + li;
+    const uint nblocks = pc.K / 256u;
+    vec4 acc = vec4(0.0f);
+    for (uint ib = 0; ib < nblocks; ++ib) {
+        const uint a4_base = ib * 64u;
+        vec4 ae = b4[a4_base + a4_e];
+        vec4 ao = b4[a4_base + a4_o];
+        acc += ae + ao;
+    }
+    float sum = acc.x + acc.y + acc.z + acc.w;
+    sum = subgroupAdd(sum);
+    if (lane == 0u) c[row0] = sum;
+}
