@@ -205,7 +205,7 @@ Hard rules:
   `[rank, ...]` intermediate before the B matmul (and skips scale when it is 1.0), covering
   `build_lora_mm`, `build_lora_mm_id`, and token-embedding LoRA. Muse Q5_K_XL + LoRA + DFlash2
   acceptance/draft counts are unchanged.
-- Hosts `.104` and `.105` are synced to `41381cdb8e` (docs) / code `068ec071c`, rebuilt rc=0
+- Hosts `.104` and `.105` are synced to `077b6c63d` (docs) / code `068ec071c`, rebuilt rc=0
   on 2026-12-21; binaries include patches 0001-0023. `.105` has a clean `ggml-rpc-server`
   running on `:50052` with `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500
   -t 16 -c`; no `llama-server` is left on `.104`. Start servers from `~/llama250.cpp/build/bin/`
