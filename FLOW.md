@@ -1,13 +1,13 @@
 # FLOW.md — working memory, findings and ranked plan for llama250.cpp
 
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 Repository: `/home/nik/Documents/llama250.cpp` (`Naster17/llama250.cpp`, remote `fork`)
-Current tested code commit: `a2e078863` (`speculative : expose DFlash adaptive EMA and allowance parameters`),
-replayed on upstream `ddf699022c3ad086134cb41aa1d6f0cea66c8996`; docs commit `81fbe08b5` updates
-patch exports for the sync. Check `git log --oneline -1` for the exact current docs/merge HEAD.
+Current tested code commit: `0752219ac` (`speculative : use uniform DFlash draft block length across parallel sequences`),
+applied on upstream `ddf699022c3ad086134cb41aa1d6f0cea66c8996` as patch series 0001-0021.
+Check `git log --oneline -1` for the exact current docs HEAD.
 Upstream base in `patches/README.md`: `ddf699022c3ad086134cb41aa1d6f0cea66c8996`
-Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from code `a2e078863` and reset to the
-final docs HEAD; binaries report `system_fingerprint` suffix `b4647-a2e078863`
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from code `0752219ac` and reset to the
+final docs HEAD; binaries include patch 0021 (parallel DFlash2 fix).
 
 This file is the persistent work log / memory for the BC-250 llama.cpp work. Keep it in English
 (repository artifact rule). Append new findings and measurements under "Session log"; do not erase
@@ -90,16 +90,19 @@ Hard rules:
   `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
 - Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
   Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
-- Hosts `.104` and `.105` were reset to the sync tree and rebuilt with `cmake --build build -j8`
-  rc=0 on both (2026-12-20); binaries are from code `a2e078863` (patch series on
-  upstream `ddf699022`). Running processes were not left by this sync; start `ggml-rpc-server`
-  on `.105` and `llama-server` on `.104` from `~/llama250.cpp/build/bin/` as needed.
-- `patches/` contains 0001-0020 re-exported against `ddf699022`; patch 0016 now only carries the
+- Patch 0021 (`0752219ac`, docs commit follows it) fixes the parallel-slot DFlash2 crash:
+  adaptive draft lengths were per-sequence but the combined DFlash draft batch assumed a uniform
+  `[block_size, n_blocks]` layout. `common_draft_len()` now uses the shortest pending length among
+  active sequences and records the actual submitted length before building base/DFlash2/DSpark
+  blocks.
+- Hosts `.104` and `.105` were reset to the patch-0021 tree and rebuilt with `cmake --build build -j8`
+  rc=0 on both (2026-12-21); binaries are from code `0752219ac` (patch series 0001-0021 on
+  upstream `ddf699022`). No test servers were left; start `ggml-rpc-server` on `.105` and
+  `llama-server` on `.104` from `~/llama250.cpp/build/bin/` as needed.
+- `patches/` contains 0001-0021 re-exported against `ddf699022`; patch 0016 now only carries the
   density-gate logic because upstream #34878 added BF16 `MUL_MAT_ID` support.
-- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 20 commits, tree
-  identical to the sync code commit.
-- `patches/` now contains 0001-0020; patch 0020 adds `LLAMA_DFLASH_EMA_ALPHA` /
-  `LLAMA_DFLASH_ALLOWANCE` (defaults 0.3 / 0.5) for adaptive DFlash.
+- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 21 commits, code tree
+  identical to `master` (excluding docs/patches files).
 
 ### Hosts
 
@@ -141,7 +144,7 @@ Hard rules:
 
 ## 3. Repository layout and exported patches
 
-Current fork is fresh upstream `8f3abefc7` + applied patches + exported `patches/0001..0020`.
+Current fork is fresh upstream `ddf699022` + applied patches + exported `patches/0001..0021`.
 `patches/README.md` is the source of truth. Apply patches to a clean checkout with:
 
 ```sh
@@ -170,6 +173,7 @@ git am /path/to/llama250.cpp/patches/00*.patch
 | `0018-qwen4exp-cache-hot-PLE-rows-in-RAM-and-upload-dequantized-embeddings.patch` | `models.h`, `qwen4exp.cpp` | Upstream PR #33976 ported to current base: host-dequantize PLE rows, 4-way hot-row cache (68 MiB for Q8_0), direct F32 upload; `LLAMA_QWEN4_PLE_CACHE=0` off. Measured **neutral** on BC-250: 64k pp 475.4 vs 476.1, 128k (93k prompt) 532.4 vs 535.1, tg within noise. |
 | `0019-speculative-adapt-DFlash-draft-length-to-recent-acceptance.patch` | `common/speculative.cpp` | Issue #34109: per-sequence EMA of accepted draft tokens sizes the next DFlash block, clamped to n_min..n_max; `LLAMA_DFLASH_ADAPTIVE=0` off. Greedy n15 128 tok: tg 11.44 vs 6.17, drafts 130 vs 886, accepted 53 vs 64, identical output head. Mixed on n7: reason 16.16 vs 20.45, code 23.75 vs 14.84. |
 | `0020-speculative-expose-DFlash-adaptive-EMA-parameters.patch` | `common/speculative.cpp` | Expose `LLAMA_DFLASH_EMA_ALPHA` (default 0.30) and `LLAMA_DFLASH_ALLOWANCE` (default 0.50) for adaptive DFlash; defaults preserve behavior. Measured alpha 0.5/allowance 0.5 ~neutral; allowance 1.0 helps code (+11%) but hurts prose (-7-9%) and is opt-in only. |
+| `0021-speculative-use-uniform-DFlash-draft-block-length.patch` | `common/speculative.cpp` | Fix crash with two parallel generating slots (`dflash2.cpp:67` `GGML_ASSERT(n_tokens % n_blocks == 0)`): adaptive DFlash draft lengths stay per-sequence, but a combined draft batch must use one uniform block size. Uses the shortest active `n_draft_next` for the round and records actual `n_draft_last`; covers base DFlash, DSpark, and DFlash2. Verified with the user Q5+LoRA+DFlash2 `-np 2` two-stream test and clean `git am` 0001-0021. |
 
 Important: `0010` and `0011` are already committed and pushed. `0011` changes the RPC protocol
 minor version: an old `ggml-rpc-server` against a new client (or vice versa) must not be mixed.
@@ -730,7 +734,7 @@ DFlash is on by default. Do not change official sampling unless explicitly compa
   `test_reason.py`, `test_apply_reason.py`, etc.
 - Recent bundle/patch dirs: `/tmp/opencode/p0p1/`, `/tmp/opencode/llama250-p0-p1.bundle`,
   `/tmp/opencode/llama250-p0p1-docs.bundle`, `/tmp/opencode/llama-verify-p0p1/`.
-- Current patch list: `patches/0001..0020`, README table; patch names canonical.
+- Current patch list: `patches/0001..0021`, README table; patch names canonical.
 - Web research artifacts (issues/PRs saved): `/tmp/opencode/gh/` (`body-*.md`, `prbody-*.md`,
   `repos-readmes.md`, `4claps-*.md`, etc.); key links can be re-fetched with `gh`.
 
@@ -907,6 +911,30 @@ Key upstream issues/PRs to revisit:
 - Production servers/workers were not left running by this sync; launch from the rebuilt
   `~/llama250.cpp/build/bin/` on both hosts. Host HEAD reset to final docs commit; no perf A/B
   against the old upstream base was run in this sync (smoke only).
+
+### 2026-12-21 — fix DFlash2 crash with two parallel generating streams (patch 0021)
+
+- Symptom: Muse-Glimmer Q5_K_XL + LoRA + DFlash2 (`-np 2 -c 300000`, checkpoints on) aborts as
+  soon as two slots generate at once: `src/models/dflash2.cpp:67:
+  GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0) failed`, stack through
+  `common_speculative_impl_draft_dflash2::draft()` -> `build_dflash2_conv()`.
+- Root cause: patch 0019 made adaptive draft length per-sequence; all drafting sequences are
+  combined into one draft-batch decode, but the DFlash graphs reshape tokens as
+  `[block_size, n_blocks]` and require equal block sizes. When two slots had different
+  `n_draft_next` (e.g. slot 0 adapted to 2, new slot 1 starts at 3), total tokens were not
+  divisible by active sequence count.
+- Fix (commit `0752219ac`, patch 0021): `common_draft_len()` in the shared DFlash base picks the
+  shortest active sequence's `next_draft_len()` for the combined round and sets `n_draft_last`
+  to the actually submitted length. Base DFlash, DSpark and DFlash2 collect active sequences first
+  (DSpark keeps markov-state/context-fit filters) and build uniform blocks. LiliCorr already uses
+  full `block_size`. No RPC or model-format change.
+- Verification: clean `git am patches/00*.patch` on upstream `ddf699022` -> rc=0, 21 commits, code
+  tree matches master; rebuilt both hosts rc=0. Exact user command (Q5_K_XL + LoRA + `-ts 570,430`
+  + DFlash2, temp port 18085, `-c 65536 -np 2`, `.105` worker `:50052`) passed two concurrent
+  requests with default env (`alpha=0.30 allowance=0.50`), and a forced unequal-length test
+  (`LLAMA_DFLASH_EMA_ALPHA=1.0 LLAMA_DFLASH_ALLOWANCE=0.0`, two 512-token requests) completed
+  both slots with health `ok` (slot acceptance 0.601 / 0.861). No assertion/crash.
+- Temp server stopped; `.105` user worker left running; `.104:8080` not left running.
 
 ### Earlier history (compressed)
 
