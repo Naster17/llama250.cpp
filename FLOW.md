@@ -936,6 +936,42 @@ Key upstream issues/PRs to revisit:
   both slots with health `ok` (slot acceptance 0.601 / 0.861). No assertion/crash.
 - Temp server stopped; `.105` user worker left running; `.104:8080` not left running.
 
+### 2026-12-21 — Q5_K_XL + LoRA speed diagnosis (no code regression)
+
+- User reported 10-15 t/s with `Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf` + Uncensored LoRA + DFlash2
+  (`-ts 570,430`, `-c 300000 -np 2`) vs earlier 20-22 t/s. Reproduced on `.104` with `/tmp/muse_q5_diag.py`
+  (exact command except temp port 18085/127.0.0.1); JSONs archived in `/tmp/opencode/q5diag/`.
+- Measured matrix (official sampling, `cache_prompt=false`, same text prompt; single = 2 runs, parallel =
+  2 concurrent 320-token requests, `.105` worker `:50052`):
+  - Q4 no LoRA: single **18.92 / 19.05 tg** (pp 100-104, acc 0.535); parallel 13.44 / 15.34.
+  - Q4 + LoRA: single **16.90 / 17.63** (pp 94-102, acc 0.572); parallel 11.58 / 14.03.
+  - Q5 no LoRA: single **16.65 / 16.95** (pp 84-87, acc 0.572); parallel 11.47 / 13.06.
+  - Q5 + LoRA: single text **14.81 / 15.63** (pp 80-85, acc 0.589), code **16.50** (acc 0.673);
+    parallel 11.07 / 12.60. Idle MemAvailable 2.39 GiB, swap ~37 MiB (no swapping).
+  - Q5 + LoRA no-spec control: single **12.93** text / 12.91 code; parallel 10.81 / 11.63. DFlash2
+    still gives +16-28% per stream and slightly higher aggregate.
+  - Q5 + LoRA adaptive off: text 12.84, code 17.32, parallel 8.17 / 11.23; adaptive on is better
+    overall (code fixed n3 slightly higher 17.32 vs 16.54, but text/parallel worse).
+  - Q5 + LoRA `-ts 520,480`: single 14.86 / 15.72 (same), idle MemAvailable 1.45 GiB (less headroom);
+    no gain, keep `-ts 570,430`.
+- Cause of the speed difference (additive, no throughput bug):
+  1. **Q5_K_XL vs Q4_K_XL**: 20.3 GB vs 14.6 GB weights -> tg -11%, pp -16% (memory-bandwidth bound).
+     Current Q4 no-LoRA 19.0 tg matches the earlier 19.21 measurement; no upstream regression.
+  2. **Runtime LoRA**: 105 rank-1 adapters (`attn_output` + `ffn_down`), F32, alpha=1, adds 210 tiny
+     matmuls + scale/add per token -> ~-8-10% tg. LoRA acceptance itself is unchanged.
+  3. **Two parallel streams**: per-stream tg ~0.65-0.75x single, while aggregate is ~1.4-1.5x single
+     (Q5+LoRA 11.1+12.6 = 23.7 t/s total vs 15.6 single). The old 20-22 t/s was single-stream
+     Q4_K_XL without LoRA (code/reason prompts); 10-15 per stream under two-stream Q5+LoRA+300k is
+     expected.
+  4. 300k context at `-ts 570,430` leaves 2.4 GiB on `.104`; `520,480` fits but is not faster;
+     `430,570` would need local weights that do not fit 16 GiB UMA at 300k.
+- Tried skipping no-op `ggml_scale(..., 1.0f)` in `build_lora_mm*` / embedding LoRA path: measured
+  14.77 / 15.63 / 16.54 (no change), reverted (unverified perf changes not committed).
+- Options if more per-stream speed is needed: Q4_K_XL (+~11% tg/+16% pp, 5.7 GiB less RAM, fits
+  `-ts 430,570`), drop/merge LoRA offline (`llama-export-lora` outputs F16 then requantization —
+  quality check needed; not done), or avoid two concurrent streams when benchmarking per-stream speed.
+  Keep DFlash2 `n_max=3 p_min=0.1` adaptive on, `-ts 570,430`, `-b 4096 -ub 512`.
+
 ### Earlier history (compressed)
 
 - Fixed RPC tensor-split UAF and internal top-k serialization (patch 0001); layer split + RPC
