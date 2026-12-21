@@ -205,11 +205,11 @@ Hard rules:
   `[rank, ...]` intermediate before the B matmul (and skips scale when it is 1.0), covering
   `build_lora_mm`, `build_lora_mm_id`, and token-embedding LoRA. Muse Q5_K_XL + LoRA + DFlash2
   acceptance/draft counts are unchanged.
-- Hosts `.104` and `.105` are reset to the patch-0023 tree and rebuilt with `cmake --build build -j8`
-  rc=0 on both (2026-12-21); binaries are from code `068ec071c` (patch series 0001-0023 on
-  upstream `ddf699022`). `.105` has a clean `ggml-rpc-server` running on `:50052` with
-  `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500 -t 16 -c`; no `llama-server`
-  is left on `.104`. Start servers from `~/llama250.cpp/build/bin/` as needed.
+- Hosts `.104` and `.105` are synced to `41381cdb8e` (docs) / code `068ec071c`, rebuilt rc=0
+  on 2026-12-21; binaries include patches 0001-0023. `.105` has a clean `ggml-rpc-server`
+  running on `:50052` with `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500
+  -t 16 -c`; no `llama-server` is left on `.104`. Start servers from `~/llama250.cpp/build/bin/`
+  as needed.
 - `patches/` contains 0001-0023 re-exported against `ddf699022`; patch 0016 now only carries the
   density-gate logic because upstream #34878 added BF16 `MUL_MAT_ID` support.
 - Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 23 commits, code tree
@@ -1203,8 +1203,7 @@ Key upstream issues/PRs to revisit:
   same prompts/seed produced identical acceptance and draft counts (text 105/178, code 117/161,
   reason 123/153); tg text 12.31 -> 13.20/13.43 t/s, code 16.98 -> 17.10, reason 17.81 -> 17.86.
   No regression; exact output path preserved for unit-scale Muse LoRA (scale 1.0 skips the scale).
-- Both hosts still need the final sync to the docs commit after this entry; `.105` worker remains
-  clean on `:50052`.
+- Both hosts are synced to this docs commit; `.105` worker remains clean on `:50052`.
 
 ### Earlier history (compressed)
 
