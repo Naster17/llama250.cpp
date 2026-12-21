@@ -212,6 +212,10 @@ Hard rules:
   `cmake --build build -j16` rc=0 on 2026-12-21; binaries include upstream `50283ac0e` and patches
   0001-0023. **All test servers were stopped after verification; no `llama-server` or
   `ggml-rpc-server` is running on either host.**
+- GitHub CI/CD is disabled for the fork: `200a75d2f` renames all 69 active
+  `.github/workflows/*.{yml,yaml}` to `.disabled` (so upstream syncs cannot silently re-enable
+  them without another rename), repo Actions permissions are `enabled=false` via API, and all
+  queued/in-progress runs were cancelled (`completed=100`).
 - `patches/` contains 0001-0023 re-exported against `50283ac0e` (README base updated); replay
   `git am -3 patches/00*.patch` on `50283ac0e` rc=0, 23 commits, code tree identical to `master`.
 - Patch replay on `50283ac0e`: `git am -3 patches/00*.patch` -> `AM_RC=0`, 23 commits, code tree
@@ -1234,6 +1238,22 @@ Key upstream issues/PRs to revisit:
 - Stopped all RPC/llama servers after testing (`pkill` on `.104` and `.105`); verified no
   `llama-server`/`ggml-rpc-server` processes or listeners remain. Removed old `/tmp` bundles and
   stale worktrees for space.
+
+### 2026-12-21 — Disable all GitHub Actions workflows in the fork
+
+- User reported all workflows failing on `Naster17/llama250.cpp`; upstream CI does not apply to
+  the BC-250 fork.
+- Renamed all 69 active `.github/workflows/*.yml` / `*.yaml` files to `*.disabled` in commit
+  `200a75d2f` and pushed to `fork/master` (upstream's `bench.yml.disabled` already was disabled;
+  now 0 active workflow files remain).
+- Disabled Actions at repository level: `PUT /repos/Naster17/llama250.cpp/actions/permissions`
+  with `enabled=false` (confirmed `{"enabled":false,...}`), so existing workflow records cannot
+  trigger even if files return in a future upstream sync.
+- Cancelled all queued/in-progress/pending runs (`CANCEL_OK=81`, then the remaining queued runs);
+  final run state has no non-completed runs and `gh run list` shows `completed=100`.
+- Note: `gh workflow disable <id>` returned HTTP 404 for all records after the workflow files
+  were removed from the default branch; repo-level Actions disable + file rename is the durable
+  fix.
 
 ### Earlier history (compressed)
 
