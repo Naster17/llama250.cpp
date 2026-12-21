@@ -197,13 +197,18 @@ Hard rules:
   `[block_size, n_blocks]` layout. `common_draft_len()` now uses the shortest pending length among
   active sequences and records the actual submitted length before building base/DFlash2/DSpark
   blocks.
-- Hosts `.104` and `.105` were reset to the patch-0021 tree and rebuilt with `cmake --build build -j8`
-  rc=0 on both (2026-12-21); binaries are from code `0752219ac` (patch series 0001-0021 on
-  upstream `ddf699022`). No test servers were left; start `ggml-rpc-server` on `.105` and
-  `llama-server` on `.104` from `~/llama250.cpp/build/bin/` as needed.
-- `patches/` contains 0001-0021 re-exported against `ddf699022`; patch 0016 now only carries the
+- Patch 0022 (`477cdba13`) adds opt-in `GGML_RPC_WIRE_BF16` / `GGML_RPC_WIRE_Q8_0` activation
+  wire compression and bumps RPC minor to 2 (`rpc_msg_get_tensor_req` gains `flags`). It is
+  deliberately not enabled by default because current pipeline parallelism hides RPC boundary
+  traffic; see the 2026-12-21 RPC pipeline entry in the session log.
+- Hosts `.104` and `.105` were reset to the patch-0022 tree and rebuilt with `cmake --build build -j8`
+  rc=0 on both (2026-12-21); binaries are from code `477cdba13` (patch series 0001-0022 on
+  upstream `ddf699022`). `.105` has a clean `ggml-rpc-server` running on `:50052` with
+  `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500 -t 16 -c`; no `llama-server`
+  is left on `.104`. Start servers from `~/llama250.cpp/build/bin/` as needed.
+- `patches/` contains 0001-0022 re-exported against `ddf699022`; patch 0016 now only carries the
   density-gate logic because upstream #34878 added BF16 `MUL_MAT_ID` support.
-- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 21 commits, code tree
+- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 22 commits, code tree
   identical to `master` (excluding docs/patches files).
 
 ### Hosts
@@ -1140,6 +1145,39 @@ Key upstream issues/PRs to revisit:
   no llama.cpp code change kept. Recorded in `bench/vk_fused/RESULTS.md` and FLOW section 0.
 - Earlier n=4 +17-22% table entries compared kernel-only reps with single-dispatch sync
   overhead; corrected conclusion is the integrated gain above.
+
+### 2026-12-21 — RPC activation wire and pipeline-overlap measurements (patch 0022)
+
+- Restored the opt-in RPC activation-wire idea from the old fork into the fresh upstream tree:
+  `GGML_RPC_WIRE_BF16` and `GGML_RPC_WIRE_Q8_0` compress F32 split-boundary tensors >= 64 KiB;
+  weights/hash-cache transfers stay raw; Q8_0 takes precedence. Async `set_tensor` uses the same
+  path, async `get_tensor` stays raw. `rpc_msg_get_tensor_req` gained `flags`, so RPC minor is now
+  2; both hosts must run the new binary.
+- Fixed a prototype bug before measuring: a `shared_ptr<vector<uint8_t>>` converted to
+  `shared_ptr<const void>` points at the vector object, not its bytes; the compressed SET_TENSOR
+  path now aliases `request->data()`.
+- Verified both hosts build rc=0, LFM3 and Muse end-to-end, and `test-rpc-multi-server` rc=0.
+  `git am patches/00*.patch` on `ddf699022` -> 22 commits, code tree identical to `master`.
+- Warm measurements (first request after server start is cold; use the second):
+  - LFM3-1.7B Q8, RPC layer split, 1200-token prompt: F32 1777 t/s; BF16 1844 t/s (+3.8%);
+    Q8_0 1761 t/s (0%).
+  - Muse-Glimmer Q4_K_XL, `-c 32768 -np 2`, 7953-token prompt, `-ts 430,570`: F32 265.6 t/s;
+    BF16 268.1 t/s (+0.9%); Q8_0 265.7 t/s (0%).
+- Explains the old +15-16% BF16 result: the current upstream scheduler has pipeline parallelism
+  and overlaps the RPC stage with the local Vulkan stage across ubatches. All-local 8k pp was
+  168.8 t/s, all-remote 154.7 t/s (161.9 with the worker Vulkan env below), split 430/570 was
+  262.6-264.8 t/s. The split wall is close to max(local stage, remote stage) plus pipeline
+  fill/drain (~3 s at 8k); boundary upload/download is off the critical path.
+- Split sweep with warm second request: 400/600 258.7, 430/570 264.8, 450/550 264.4,
+  460/540 ~247, 490/510 ~244, 520/480 ~228 (earlier single-request numbers are noisy).
+  Keep `-ts 430,570` for this model/pipeline; more remote layers make the remote stage slower.
+- `.105` worker env `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500` improved
+  all-remote 8k pp 154.7 -> 161.9 t/s in one A/B, but the split result at 430/570 was unchanged
+  because the local stage dominates. Treat this as a small/noisy effect, not a validated win.
+- Decision: keep patch 0022 opt-in only; do not enable either wire mode by default. RPC is not the
+  remaining Muse bottleneck. Further RPC ideas (2.5GbE, async copy, graph-cache tuning) cannot
+  beat the measured pipeline overlap by much; the remaining lever is compute (kernels/quant) or a
+  different split/placement, not wire compression.
 
 ### Earlier history (compressed)
 
