@@ -216,6 +216,21 @@ Hard rules:
   `.github/workflows/*.{yml,yaml}` to `.disabled` (so upstream syncs cannot silently re-enable
   them without another rename), repo Actions permissions are `enabled=false` via API, and all
   queued/in-progress runs were cancelled (`completed=100`).
+- Muse server OOM incident (2026-12-21 late): `.104:8080` hit `vk:Device:createEvent
+  ErrorOutOfDeviceMemory` after the 3h session grew to ~150k tokens; both boards had almost no
+  available RAM (`.104` 1.3G, `.105` 0.2G) and `.105` worker had been started without
+  `GGML_VK_MAX_NODES_PER_SUBMIT=500`. The server process died on a repro request; its in-memory
+  150k prompt context/checkpoints were lost (no disk prompt cache was configured).
+- Current running config (safe, balanced): `.105` clean worker with
+  `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`;
+  `.104:8080` server launched with `-ts 535,465 -c 262144 -cvram 256 -cram 8192
+  --cache-disk /home/nik/.cache/llama-server-prompt --cache-disk-max-size 32768`, all other
+  user flags unchanged (`-c 300000 -ts 570,430` previously overloaded `.105`; the first
+  `-ts` value goes to `RPC0`/`.105`, second to local `Vulkan0`/`.104`). Startup headroom is now
+  ~1.7G on `.104` and ~2.2G on `.105`. `--cache-disk` also disables device checkpoints
+  (`ckpt_on_device` requires empty disk cache path), moving checkpoints to host memory and
+  removing RPC device-checkpoint allocations. Disk prompt cache is enabled for future recovery;
+  current server log: `/tmp/muse_safe_final2.log`.
 - `patches/` contains 0001-0023 re-exported against `50283ac0e` (README base updated); replay
   `git am -3 patches/00*.patch` on `50283ac0e` rc=0, 23 commits, code tree identical to `master`.
 - Patch replay on `50283ac0e`: `git am -3 patches/00*.patch` -> `AM_RC=0`, 23 commits, code tree
@@ -1254,6 +1269,27 @@ Key upstream issues/PRs to revisit:
 - Note: `gh workflow disable <id>` returned HTTP 404 for all records after the workflow files
   were removed from the default branch; repo-level Actions disable + file rename is the durable
   fix.
+
+### 2026-12-21 — Muse `vk:Device:createEvent ErrorOutOfDeviceMemory` crash triage
+
+- User reported `.104:8080` returning `vk:Device:createEvent ErrorOutOfDeviceMemory` with a
+  ~150k-token session; process was pid 24077 (3h09 runtime), `.105` worker pid 32680 (3h10).
+  `.104` had 1.3G available + 4.7G swap used; `.105` had 0.2G available, 14.4G used. The
+  150k context state/checkpoints + 3h graph/worker growth had exhausted UMA; creating a Vulkan
+  event failed. A repro request caused the `.104` server process to die and release memory; the
+  in-memory prompt context was not recoverable (no `--cache-disk` configured). User confirmed no
+  need to preserve the prompt.
+- Tried clean worker/restarts; measured startup used memory by `-ts`: first `-ts` is allocated
+  to `RPC0`/`.105`, second to `Vulkan0`/`.104`. `-ts 570,430` put 57% on `.105` and left only
+  ~1.0G there; moving to `-ts 535,465` balanced available memory to ~1.7G `.104` / ~2.2G `.105`.
+  `-ts 480,520` overloaded `.104` (0.5G); `-ts 600,400` overloaded `.105` (0.74G).
+- Enabled `--cache-disk /home/nik/.cache/llama-server-prompt --cache-disk-max-size 32768`; this
+  also turns off device checkpoints by design (`cache_disk_path` non-empty), removing RPC
+  device-checkpoint allocations. Server currently running with `-ts 535,465 -c 262144
+  -cvram 256 -cram 8192 -ctxcp 16 -cms 8192`, `--cache-prompt`, clean `.105` worker with
+  `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`. Health/tiny request OK;
+  server remains running on `.104:8080` (do not kill without user approval). Full 150k prompt
+  repro not rerun because prefill is ~18 min.
 
 ### Earlier history (compressed)
 
