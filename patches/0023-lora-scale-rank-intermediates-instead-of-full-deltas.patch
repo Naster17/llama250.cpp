@@ -1,0 +1,79 @@
+From 068ec071ccea1cc059d23ab2e4adbbc3b84ba79a Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Mon, 21 Dec 2026 19:50:18 +0100
+Subject: [PATCH] lora : scale rank intermediates instead of full deltas
+
+- build_lora_mm, build_lora_mm_id and embedding LoRA now apply the
+  scalar adapter scale to the small [rank, ...] intermediate before the
+  B matmul instead of scaling the full [out, ...] delta; skip scale when
+  it is 1.0.
+- Muse Q5_K_XL + LoRA + DFlash2 at -ts 570,430: acceptance and draft
+  counts unchanged (text 0.590, code 0.727, reason 0.804); tg text
+  12.31 -> 13.20/13.43, code 16.98 -> 17.10, reason 17.81 -> 17.86.
+---
+ src/llama-graph.cpp | 33 ++++++++++++++++++---------------
+ 1 file changed, 18 insertions(+), 15 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 0605fadff..e4a1ff96a 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1938,12 +1938,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+         const float adapter_scale = lora.second;
+         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+ 
+-        ggml_tensor * ab_cur = ggml_mul_mat(
+-                ctx0, lw->b,
+-                ggml_mul_mat(ctx0, lw->a, cur)
+-                );
++        ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lw->a, cur);
++        if (scale != 1.0f) {
++            // scale the small [rank, n_tokens] intermediate, not the full [out, n_tokens] delta
++            ab_cur = ggml_scale(ctx0, ab_cur, scale);
++        }
++        ab_cur = ggml_mul_mat(ctx0, lw->b, ab_cur);
+ 
+-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+         res = ggml_add(ctx0, res, ab_cur);
+     }
+ 
+@@ -2030,13 +2031,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+         const float rank  = (float) lw->b->ne[0];
+         const float scale = alpha ? lora.second * alpha / rank : lora.second;
+ 
+-        ggml_tensor * ab_cur = ggml_mul_mat_id(
+-                ctx0, lw->b,
+-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
+-                ids
+-                );
++        ggml_tensor * ab_cur = ggml_mul_mat_id(ctx0, lw->a, cur, ids);
++        if (scale != 1.0f) {
++            // scale the small [rank, n_expert, n_tokens] intermediate, not the full delta
++            ab_cur = ggml_scale(ctx0, ab_cur, scale);
++        }
++        ab_cur = ggml_mul_mat_id(ctx0, lw->b, ab_cur, ids);
+ 
+-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
+         res = ggml_add(ctx0, res, ab_cur);
+     }
+ 
+@@ -2956,10 +2957,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+             const float adapter_scale = lora.second;
+             const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+ 
+-            ggml_tensor * inpL_delta = ggml_scale(ctx0, ggml_mul_mat(
+-                        ctx0, lw->b, // non-transposed lora_b
+-                        ggml_get_rows(ctx0, lw->a, ids)
+-                        ), scale);
++            ggml_tensor * inpL_delta = ggml_get_rows(ctx0, lw->a, ids);
++            if (scale != 1.0f) {
++                // scale the small [rank, n_tokens] rows, not the full [n_embd, n_tokens] delta
++                inpL_delta = ggml_scale(ctx0, inpL_delta, scale);
++            }
++            inpL_delta = ggml_mul_mat(ctx0, lw->b, inpL_delta);
+ 
+             cur = ggml_add(ctx0, cur, inpL_delta);
+         }
+-- 
+2.56.1
+

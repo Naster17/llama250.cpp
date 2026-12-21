@@ -199,16 +199,20 @@ Hard rules:
   blocks.
 - Patch 0022 (`477cdba13`) adds opt-in `GGML_RPC_WIRE_BF16` / `GGML_RPC_WIRE_Q8_0` activation
   wire compression and bumps RPC minor to 2 (`rpc_msg_get_tensor_req` gains `flags`). It is
-  deliberately not enabled by default because current pipeline parallelism hides RPC boundary
-  traffic; see the 2026-12-21 RPC pipeline entry in the session log.
-- Hosts `.104` and `.105` were reset to the patch-0022 tree and rebuilt with `cmake --build build -j8`
-  rc=0 on both (2026-12-21); binaries are from code `477cdba13` (patch series 0001-0022 on
+  deliberately not enabled by default; on Q5_K_XL Muse BF16 gives ~+7% pp while Q8_0 is neutral
+  (and lossy), and boundary traffic is mostly hidden by pipeline overlap.
+- Patch 0023 (`068ec071c`) moves LoRA scalar scaling from the full `[out, ...]` delta to the small
+  `[rank, ...]` intermediate before the B matmul (and skips scale when it is 1.0), covering
+  `build_lora_mm`, `build_lora_mm_id`, and token-embedding LoRA. Muse Q5_K_XL + LoRA + DFlash2
+  acceptance/draft counts are unchanged.
+- Hosts `.104` and `.105` are reset to the patch-0023 tree and rebuilt with `cmake --build build -j8`
+  rc=0 on both (2026-12-21); binaries are from code `068ec071c` (patch series 0001-0023 on
   upstream `ddf699022`). `.105` has a clean `ggml-rpc-server` running on `:50052` with
   `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500 -t 16 -c`; no `llama-server`
   is left on `.104`. Start servers from `~/llama250.cpp/build/bin/` as needed.
-- `patches/` contains 0001-0022 re-exported against `ddf699022`; patch 0016 now only carries the
+- `patches/` contains 0001-0023 re-exported against `ddf699022`; patch 0016 now only carries the
   density-gate logic because upstream #34878 added BF16 `MUL_MAT_ID` support.
-- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 22 commits, code tree
+- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 23 commits, code tree
   identical to `master` (excluding docs/patches files).
 
 ### Hosts
@@ -1178,6 +1182,29 @@ Key upstream issues/PRs to revisit:
   remaining Muse bottleneck. Further RPC ideas (2.5GbE, async copy, graph-cache tuning) cannot
   beat the measured pipeline overlap by much; the remaining lever is compute (kernels/quant) or a
   different split/placement, not wire compression.
+
+### 2026-12-21 — Q5_K_XL Muse: BF16 wire pp win and LoRA scale fix (patch 0023)
+
+- User requested validation on the production **Q5_K_XL + LoRA + DFlash2** model, not Q4. Ran
+  `/tmp/muse_q5_wire.py` on `.104` with the user's flags (`-ts 570,430`, `-c 65536/300000 -np 2`,
+  Q8 global KV, f16 SWA, DFlash2 n3/p0.1 adaptive, `LLAMA_DFLASH_DEV=1`, `-b 4096 -ub 512`).
+- Q5_K_XL 4k pp, warm second request, A/B/A: F32 142.64 / 142.83 t/s; BF16 **152.75 t/s
+  (+7.1%)**; Q8_0 142.47 t/s (+0.6% vs base). 8k pp at 65k ctx: F32 143.63; BF16
+  **154.27 t/s (+7.4%)**. 8k pp at `-c 300000`: F32 142.51; BF16 **152.95 t/s (+7.3%)**.
+  So the Q5 production config does benefit from BF16 activation wire (~+7% pp), unlike Q4
+  (`-ts 430,570`) where the local stage dominated. Keep BF16 opt-in (`GGML_RPC_WIRE_BF16=1`),
+  not default; Q8_0 is lossy and gives no meaningful gain.
+- Q5 tg with DFlash2 (256 tokens, same prompts): BF16 acceptance/tokens varied with sampling;
+  no clear tg gain. Greedy 128-token code prompt had identical acceptance 73/102 and tg 15.61 ->
+  15.79 (noise). Keep tg conclusion: wire compression is a pp lever only.
+- LoRA fix (patch 0023): moved scalar scale from the full `[out, ...]` LoRA delta to the small
+  `[rank, ...]` intermediate before the B matmul in `build_lora_mm`, `build_lora_mm_id`, and
+  token-embedding LoRA; skip `ggml_scale` when scale == 1.0. On Q5_K_XL + LoRA + DFlash2, the
+  same prompts/seed produced identical acceptance and draft counts (text 105/178, code 117/161,
+  reason 123/153); tg text 12.31 -> 13.20/13.43 t/s, code 16.98 -> 17.10, reason 17.81 -> 17.86.
+  No regression; exact output path preserved for unit-scale Muse LoRA (scale 1.0 skips the scale).
+- Both hosts still need the final sync to the docs commit after this entry; `.105` worker remains
+  clean on `:50052`.
 
 ### Earlier history (compressed)
 
