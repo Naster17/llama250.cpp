@@ -164,56 +164,58 @@ Hard rules:
 - Remotes:
   - `fork` = `https://github.com/Naster17/llama250.cpp.git`
   - `upstream` = `https://github.com/ggml-org/llama.cpp`
-- `master` was `2ce887385` before the 2026-12-20 sync; the sync merge commit follows it.
-- Sync branch `sync/upstream-ddf699022` = upstream `ddf699022` + replayed patches 0001-0020
-  (code `a2e078863`, docs `81fbe08b5`), then merged into `master` preserving the fork history.
-- Sync highlights: 39 upstream commits (`8f3abefc7..ddf699022`), including Vulkan fused MoE
-  expert kernels #33745, command-buffer capture/reuse #34011, device-lost graph failure #27183,
-  BF16 activations/dst #34878, DFlash draft-device feature-buffer check #35226. No upstream RPC
-  protocol changes; patched protocol remains major 12 minor 1.
-- Upstream #34878 removed the old BF16 `MUL_MAT_ID` rejection guard; patch 0016 conflict was
-  resolved by keeping upstream's new BF16 support and only retaining the density-gate changes.
+- `master` was `2ce887385` before the 2026-12-20 sync; the 2026-12-21 sync merge commit is
+  `e3acaf47a` (`merge: sync upstream llama.cpp 50283ac0e and preserve BC-250 patch series`).
+- Sync branch `sync/upstream-50283ac0e` = upstream `50283ac0e` + replayed patches 0001-0023
+  (code `5d3df6fc8`); merged into `master` preserving the fork history.
+- Sync highlights: 26 upstream commits (`ddf699022..50283ac0e`), including sparse-attention
+  `--kv-offload-dir` #34174, MoE cache warmup #35301, DFlash2 redundant-copy removal #35371,
+  token-aware Muse Glimmer/Spark parser #35283, BF16 matmul Vulkan CI fix #35244, server router
+  eviction guard #35268, OpenCL gated-delta-net/LLM changes, and new model/convert work.
+  No upstream RPC protocol changes; patched protocol remains major 12 minor 2.
 - Old code commits replaced in history by the replay on the new base:
-  - `a2e078863` speculative : expose DFlash adaptive EMA and allowance parameters
-  - `98f1feacd` speculative : adapt DFlash draft length to recent acceptance
-  - `9a5430e4a` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
-  - `9307c64c1` vulkan : fix density gate call in codegen
-  - `d595ff585` vulkan : use density gate for MUL_MAT_VEC_ID path
-  - `c32213e57` llama : use MADV_POPULATE_READ on Linux to improve TTFT
-  - `56ca8134c` vulkan : write unpinned async uploads directly into host-visible buffers
-  - `ea45fa882` vulkan: fix get_rows shader recipe types
-  - `d0ec61528` vulkan: faster get_rows for short rows
-  - `34876e09a` rpc : age out cached server graphs to bound worker memory
-  - `770bf0979` vulkan : skip whole-cache dequantization in scalar FA on AMD RDNA1
-  - `6ad5eb079` vulkan : enable scalar FA shmem staging on AMD RDNA UMA
-- Worktrees: `/home/nik/Documents/llama250.cpp` main; `/tmp/opencode/llama-verify-all` (clean
-  replay of patches 0001-0020 on `8f3abefc7`), plus older prunable verification worktrees.
+  - `5d3df6fc8` lora : scale rank intermediates instead of full deltas
+  - `5fc87ac18` rpc : optional BF16 and Q8_0 activation wire
+  - `99d02a754` speculative : use uniform DFlash draft block length across parallel sequences
+  - `90dc7e8ec` speculative : expose DFlash adaptive EMA and allowance parameters
+  - `1d6439517` speculative : adapt DFlash draft length to recent acceptance
+  - `9ea7f7ffa` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
+  - `224c66446` vulkan : fix density gate call in codegen
+  - `cb7619cca` vulkan : use density gate for MUL_MAT_VEC_ID path
+  - `fd26441a2` llama : use MADV_POPULATE_READ on Linux to improve TTFT
+  - `84d7a7cda` vulkan : write unpinned async uploads directly into host-visible buffers
+  - `1c08e3751` vulkan: fix get_rows shader recipe types
+  - `6d5d11de6` vulkan: faster get_rows for short rows
+  - `6b79a734f` rpc : age out cached server graphs to bound worker memory
+  - `1f680179b` vulkan : skip whole-cache dequantization in scalar FA on AMD RDNA1
+  - `3ca45a028` vulkan : enable scalar FA shmem staging on AMD RDNA UMA
+- Worktrees: `/home/nik/Documents/llama250.cpp` main; `/home/nik/tmp/llama-sync-50283`
+  clean replay of patches 0001-0023 on `50283ac0e` (`sync/upstream-50283ac0e`). Old verification
+  worktrees removed during /tmp cleanup; keep only the active sync worktree.
 - Branches: `master`; old `pr-35154`, `pr-35154-swa-cache`, `sparse-full-attn`,
   `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
 - Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
   Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
-- Patch 0021 (`0752219ac`, docs commit follows it) fixes the parallel-slot DFlash2 crash:
-  adaptive draft lengths were per-sequence but the combined DFlash draft batch assumed a uniform
-  `[block_size, n_blocks]` layout. `common_draft_len()` now uses the shortest pending length among
-  active sequences and records the actual submitted length before building base/DFlash2/DSpark
-  blocks.
-- Patch 0022 (`477cdba13`) adds opt-in `GGML_RPC_WIRE_BF16` / `GGML_RPC_WIRE_Q8_0` activation
+- Patch 0021 (`99d02a754`) fixes the parallel-slot DFlash2 crash: adaptive draft lengths were
+  per-sequence but the combined DFlash draft batch assumed a uniform `[block_size, n_blocks]`
+  layout. `common_draft_len()` now uses the shortest pending length among active sequences and
+  records the actual submitted length before building base/DFlash2/DSpark blocks.
+- Patch 0022 (`5fc87ac18`) adds opt-in `GGML_RPC_WIRE_BF16` / `GGML_RPC_WIRE_Q8_0` activation
   wire compression and bumps RPC minor to 2 (`rpc_msg_get_tensor_req` gains `flags`). It is
   deliberately not enabled by default; on Q5_K_XL Muse BF16 gives ~+7% pp while Q8_0 is neutral
   (and lossy), and boundary traffic is mostly hidden by pipeline overlap.
-- Patch 0023 (`068ec071c`) moves LoRA scalar scaling from the full `[out, ...]` delta to the small
+- Patch 0023 (`5d3df6fc8`) moves LoRA scalar scaling from the full `[out, ...]` delta to the small
   `[rank, ...]` intermediate before the B matmul (and skips scale when it is 1.0), covering
   `build_lora_mm`, `build_lora_mm_id`, and token-embedding LoRA. Muse Q5_K_XL + LoRA + DFlash2
   acceptance/draft counts are unchanged.
-- Hosts `.104` and `.105` are synced to `077b6c63d` (docs) / code `068ec071c`, rebuilt rc=0
-  on 2026-12-21; binaries include patches 0001-0023. `.105` has a clean `ggml-rpc-server`
-  running on `:50052` with `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500
-  -t 16 -c`; no `llama-server` is left on `.104`. Start servers from `~/llama250.cpp/build/bin/`
-  as needed.
-- `patches/` contains 0001-0023 re-exported against `ddf699022`; patch 0016 now only carries the
-  density-gate logic because upstream #34878 added BF16 `MUL_MAT_ID` support.
-- Patch replay: clean `git am patches/00*.patch` on `ddf699022` -> `AM_RC=0`, 23 commits, code tree
-  identical to `master` (excluding docs/patches files).
+- Hosts `.104` and `.105` are synced to `e3acaf47a` (sync merge) and full-built with
+  `cmake --build build -j16` rc=0 on 2026-12-21; binaries include upstream `50283ac0e` and patches
+  0001-0023. **All test servers were stopped after verification; no `llama-server` or
+  `ggml-rpc-server` is running on either host.**
+- `patches/` contains 0001-0023 re-exported against `50283ac0e` (README base updated); replay
+  `git am -3 patches/00*.patch` on `50283ac0e` rc=0, 23 commits, code tree identical to `master`.
+- Patch replay on `50283ac0e`: `git am -3 patches/00*.patch` -> `AM_RC=0`, 23 commits, code tree
+  identical to `master` (excluding docs/patches/bench files).
 
 ### Hosts
 
@@ -1203,7 +1205,35 @@ Key upstream issues/PRs to revisit:
   same prompts/seed produced identical acceptance and draft counts (text 105/178, code 117/161,
   reason 123/153); tg text 12.31 -> 13.20/13.43 t/s, code 16.98 -> 17.10, reason 17.81 -> 17.86.
   No regression; exact output path preserved for unit-scale Muse LoRA (scale 1.0 skips the scale).
-- Both hosts are synced to this docs commit; `.105` worker remains clean on `:50052`.
+- Both hosts are synced to this docs commit; all test servers were stopped (none running).
+
+### 2026-12-21 — Upstream sync `ddf699022 → 50283ac0e` (26 commits)
+
+- Fetched `upstream/master` at `50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb` (26 commits after
+  `ddf699022`). Replayed all 23 BC-250 patches on a clean worktree
+  `/home/nik/tmp/llama-sync-50283`: `git am -3 patches/00*.patch` -> `AM_RC=0`; all 23
+  commits applied cleanly after 3-way context merge. Merged `sync/upstream-50283ac0e` into
+  `master` with no conflicts (`e3acaf47a`), preserving docs/bench/patches.
+- Upstream relevant changes: sparse-attn KV offload `--kv-offload-dir` #34174; MoE cache warmup
+  #35301; DFlash2 redundant-copy removal #35371 (verified acceptance unchanged in smoke);
+  token-aware Muse Glimmer/Spark parser #35283 (parser file renamed to `common/parsers/muse.cpp`);
+  Vulkan BF16 matmul CI fix #35244; server router eviction guard #35268; OpenCL/model additions.
+  RPC protocol unchanged (major 12 minor 2).
+- Re-exported all `patches/0001..0023` against `50283ac0e`; README base/verification updated;
+  `git am -3 patches/00*.patch` replay verification rc=0 (23 commits, code tree identical to
+  `master`).
+- Full builds on both hosts (`cmake --build build -j16`) at `e3acaf47a`: **rc=0** on `.104` and
+  `.105`.
+- Verification on the new binaries: `test-rpc-multi-server 192.168.1.105:50052` rc=0;
+  `test-backend-ops -b Vulkan0 -o GET_ROWS` rc=0; `-o MUL_MAT_ID` rc=0;
+  `-o FLASH_ATTN_EXT -p "hsk=256"` rc=0; `test-llama-mmap` 493 assertions / 0 failures;
+  `test-chat` all tests passed. Q5_K_XL + LoRA + DFlash2 smoke on `.104` with `.105` worker:
+  startup 81.1 s, warm 4k pp 142.54 t/s, acceptance identical to pre-sync
+  (text 105/178, code 117/161, reason 123/153), tg text 12.16 (noisy single request),
+  code 17.15, reason 17.96 t/s.
+- Stopped all RPC/llama servers after testing (`pkill` on `.104` and `.105`); verified no
+  `llama-server`/`ggml-rpc-server` processes or listeners remain. Removed old `/tmp` bundles and
+  stale worktrees for space.
 
 ### Earlier history (compressed)
 
