@@ -1222,6 +1222,25 @@ protected:
         return n_draft;
     }
 
+    // All blocks in one draft decode must have the same token count because the
+    // DFlash graphs reshape the batch into [block_size, n_blocks].  Adaptive
+    // lengths are tracked per sequence, so when sequences are batched together
+    // use the shortest pending block for this round (never more than one
+    // sequence's requested length, so the graph semantics stay identical).
+    int32_t common_draft_len(const std::vector<llama_seq_id> & seq_ids) {
+        if (seq_ids.empty()) {
+            return 0;
+        }
+        int32_t n_draft = next_draft_len(seq_ids[0]);
+        for (size_t i = 1; i < seq_ids.size(); ++i) {
+            n_draft = std::min(n_draft, next_draft_len(seq_ids[i]));
+        }
+        for (llama_seq_id seq_id : seq_ids) {
+            n_draft_last[seq_id] = n_draft;
+        }
+        return n_draft;
+    }
+
 public:
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
@@ -1391,18 +1410,25 @@ public:
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        std::vector<llama_seq_id> active;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
-                continue;
+            if (dparams[seq_id].drafting) {
+                active.push_back(seq_id);
             }
+        }
+        if (active.empty()) {
+            return;
+        }
+        const int32_t n_draft_common = common_draft_len(active);
+
+        for (llama_seq_id seq_id : active) {
+            auto & dp = dparams[seq_id];
 
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = next_draft_len(seq_id);
-            const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_block_tokens = n_draft_common + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1600,6 +1626,7 @@ public:
 
         block_state.clear();
 
+        std::vector<llama_seq_id> active;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1611,6 +1638,26 @@ public:
             if (has_markov_context && !state) {
                 continue;
             }
+
+            const int32_t n_draft = next_draft_len(seq_id);
+            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
+
+            // a block that does not fit in the draft context skips drafting for this sequence
+            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
+            active.push_back(seq_id);
+        }
+        if (active.empty()) {
+            return;
+        }
+        const int32_t n_draft_common = common_draft_len(active);
+
+        for (llama_seq_id seq_id : active) {
+            auto & dp = dparams[seq_id];
+
+            // the Markov head reads the context state of the token before the block, no draft without it
+            const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
             sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
@@ -1624,13 +1671,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = next_draft_len(seq_id);
-            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
-
-            // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
-            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
-                continue;
-            }
+            const int32_t n_block_tokens = n_draft_common + (sample_from_anchor ? 0 : 1);
 
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1793,18 +1834,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        std::vector<llama_seq_id> active;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
-                continue;
+            if (dparams[seq_id].drafting) {
+                active.push_back(seq_id);
             }
+        }
+        if (active.empty()) {
+            return;
+        }
+        const int32_t n_draft_common = common_draft_len(active);
+
+        for (llama_seq_id seq_id : active) {
+            auto & dp = dparams[seq_id];
 
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = next_draft_len(seq_id);
-            const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_block_tokens = n_draft_common + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
