@@ -1,5 +1,6 @@
 #include "ggml-rpc.h"
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "transport.h"
@@ -252,6 +253,7 @@ struct rpc_msg_get_tensor_req {
     rpc_tensor tensor;
     uint64_t offset;
     uint64_t size;
+    uint64_t flags; // bit 0: BF16 wire, bit 1: Q8_0 wire
 };
 
 struct rpc_msg_copy_tensor_req {
@@ -1095,6 +1097,61 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
     return response.result != 0;
 }
 
+// Opt-in activation wire compression at RPC split boundaries. Weights and hash-cache
+// transfers always stay raw. Decode-sized tensors (< 64 KiB) stay raw so tg is untouched.
+enum rpc_wire_mode : uint8_t {
+    RPC_WIRE_NONE = 0,
+    RPC_WIRE_BF16 = 2, // set_tensor cache_flag bit 1, get_tensor flags bit 0
+    RPC_WIRE_Q8_0 = 4, // set_tensor cache_flag bit 2, get_tensor flags bit 1
+};
+
+static bool rpc_wire_env_enabled(const char * name) {
+    static const bool bf16 = [] { const char * e = getenv("GGML_RPC_WIRE_BF16"); return e != nullptr && e[0] != '0'; }();
+    static const bool q8   = [] { const char * e = getenv("GGML_RPC_WIRE_Q8_0"); return e != nullptr && e[0] != '0'; }();
+    return name[0] == 'Q' ? q8 : bf16;
+}
+
+static uint8_t rpc_wire_mode_for(const ggml_tensor * tensor, size_t offset, size_t size) {
+    if (tensor == nullptr || tensor->type != GGML_TYPE_F32 || tensor->buffer == nullptr ||
+        tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || size < 65536) {
+        return RPC_WIRE_NONE;
+    }
+    if (rpc_wire_env_enabled("GGML_RPC_WIRE_Q8_0") && size % 128 == 0 && offset % 128 == 0) {
+        return RPC_WIRE_Q8_0;
+    }
+    if (rpc_wire_env_enabled("GGML_RPC_WIRE_BF16") && size % 4 == 0 && offset % 4 == 0) {
+        return RPC_WIRE_BF16;
+    }
+    return RPC_WIRE_NONE;
+}
+
+static size_t rpc_wire_payload_bytes(uint8_t mode, size_t size) {
+    if (mode == RPC_WIRE_Q8_0) {
+        return (size / 128) * 34;
+    }
+    if (mode == RPC_WIRE_BF16) {
+        return size / 2;
+    }
+    return size;
+}
+
+static void rpc_wire_encode(uint8_t mode, const void * data, size_t size, uint8_t * out) {
+    if (mode == RPC_WIRE_Q8_0) {
+        quantize_row_q8_0_ref((const float *) data, (block_q8_0 *) out, (int64_t) (size / 4));
+    } else if (mode == RPC_WIRE_BF16) {
+        ggml_fp32_to_bf16_row((const float *) data, (ggml_bf16_t *) out, (int64_t) (size / 4));
+    }
+}
+
+static void rpc_wire_decode(uint8_t mode, const uint8_t * wire, size_t wire_size, void * data, size_t size) {
+    if (mode == RPC_WIRE_Q8_0) {
+        dequantize_row_q8_0((const block_q8_0 *) wire, (float *) data, (int64_t) (wire_size / 34 * 32));
+    } else if (mode == RPC_WIRE_BF16) {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) wire, (float *) data, (int64_t) (wire_size / 2));
+    }
+    GGML_UNUSED(size);
+}
+
 static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     const rpc_tensor wire = serialize_tensor(tensor);
@@ -1102,6 +1159,17 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
              rpc_log_format_size(size).c_str());
     uint8_t cache_flag;
     if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
+        return;
+    }
+    const uint8_t wire_mode = rpc_wire_mode_for(tensor, offset, size);
+    if (wire_mode != RPC_WIRE_NONE) {
+        const size_t payload_size = rpc_wire_payload_bytes(wire_mode, size);
+        auto request = std::make_shared<std::vector<uint8_t>>(sizeof(rpc_msg_set_tensor_req) + payload_size);
+        const rpc_msg_set_tensor_req header = { wire, (uint8_t) (cache_flag | wire_mode), offset };
+        memcpy(request->data(), &header, sizeof(header));
+        rpc_wire_encode(wire_mode, data, size, request->data() + sizeof(header));
+        std::shared_ptr<const void> input(request, request->data());
+        ctx->dispatcher->send(RPC_CMD_SET_TENSOR, input, request->size(), nullptr, 0, nullptr, 0);
         return;
     }
     // | rpc_msg_set_tensor_req | data (size bytes) |
@@ -1153,6 +1221,16 @@ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     request->tensor = serialize_tensor(tensor);
     request->offset = offset;
     request->size = size;
+    request->flags = 0;
+    const uint8_t wire_mode = rpc_wire_mode_for(tensor, offset, size);
+    if (wire_mode != RPC_WIRE_NONE) {
+        const size_t payload_size = rpc_wire_payload_bytes(wire_mode, size);
+        std::vector<uint8_t> payload(payload_size);
+        request->flags = wire_mode == RPC_WIRE_Q8_0 ? 2 : 1;
+        ctx->dispatcher->send(RPC_CMD_GET_TENSOR, request, sizeof(*request), nullptr, 0, payload.data(), payload.size());
+        rpc_wire_decode(wire_mode, payload.data(), payload.size(), data, size);
+        return;
+    }
     ctx->dispatcher->send(RPC_CMD_GET_TENSOR, request, sizeof(*request), nullptr, 0, data, size);
 }
 
@@ -1340,9 +1418,16 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
         return;
     }
     // the caller may reuse data once this returns, so it is copied into the request
-    rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
-    writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
-    writer.write_bytes(data, size);
+    const uint8_t wire_mode = rpc_wire_mode_for(tensor, offset, size);
+    rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + rpc_wire_payload_bytes(wire_mode ? wire_mode : RPC_WIRE_NONE, size));
+    writer.write(rpc_msg_set_tensor_req{ wire, (uint8_t) (cache_flag | wire_mode), offset });
+    if (wire_mode != RPC_WIRE_NONE) {
+        const size_t payload_size = rpc_wire_payload_bytes(wire_mode, size);
+        writer.buf->resize(sizeof(rpc_msg_set_tensor_req) + payload_size);
+        rpc_wire_encode(wire_mode, data, size, writer.buf->data() + sizeof(rpc_msg_set_tensor_req));
+    } else {
+        writer.write_bytes(data, size);
+    }
     ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
 }
 
@@ -1354,6 +1439,7 @@ static void ggml_backend_rpc_get_tensor_async(ggml_backend_t backend, const ggml
     request->tensor = serialize_tensor(tensor);
     request->offset = offset;
     request->size = size;
+    request->flags = 0; // async reads stay raw; decode into caller memory directly
     ctx->dispatcher->send_async(RPC_CMD_GET_TENSOR, request, sizeof(*request), data, size);
 }
 
@@ -1805,6 +1891,8 @@ private:
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
+    // expanded F32 data for BF16/Q8_0 wire transfers
+    std::vector<uint8_t> set_tensor_f32_buf;
     ggml_context_ptr req_ctx;
 };
 
@@ -2198,7 +2286,18 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
     }
     const uint8_t  cache_flag = request.cache_flag;
     const uint64_t offset     = request.offset;
-    const size_t   size       = input_size - sizeof(request);
+    const size_t   wire_size  = input_size - sizeof(request);
+    const bool     wire_bf16  = (cache_flag & RPC_WIRE_BF16) != 0;
+    const bool     wire_q8    = (cache_flag & RPC_WIRE_Q8_0) != 0;
+    if (wire_q8 && wire_size % 34 != 0) {
+        LOG_ERROR("[%s] invalid Q8_0 wire size %zu\n", __func__, wire_size);
+        return false;
+    }
+    if (wire_bf16 && wire_size % 2 != 0) {
+        LOG_ERROR("[%s] invalid BF16 wire size %zu\n", __func__, wire_size);
+        return false;
+    }
+    const size_t   size       = wire_q8 ? wire_size / 34 * 128 : wire_bf16 ? wire_size * 2 : wire_size;
 
     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
     if (!rpc_check_region(__func__, tensor, offset, size)) {
@@ -2208,7 +2307,7 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
             rpc_log_format_size(size).c_str());
 
-    if (cache_dir && cache_flag) {
+    if (cache_dir && (cache_flag & 1)) {
         // the whole data is needed to compute the hash
         std::vector<uint8_t> data(size);
         if (!sock->recv_data(data.data(), size)) {
@@ -2223,6 +2322,30 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
         ofs.write((const char *)data.data(), size);
         LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
         ggml_backend_tensor_set(tensor, data.data(), offset, size);
+        return true;
+    }
+
+    if (wire_bf16 || wire_q8) {
+        const size_t chunk_size = 4*1024*1024;
+        size_t f32_cap = wire_q8 ? (chunk_size / 34 * 128) : chunk_size * 2;
+        if (set_tensor_f32_buf.size() < f32_cap) {
+            set_tensor_f32_buf.resize(f32_cap);
+        }
+        if (set_tensor_buf.size() < chunk_size) {
+            set_tensor_buf.resize(chunk_size);
+        }
+        for (size_t done = 0; done < wire_size; ) {
+            size_t n = std::min(wire_size - done, chunk_size);
+            n -= wire_q8 ? n % 34 : n % 2;
+            if (n == 0 || !sock->recv_data(set_tensor_buf.data(), n)) {
+                return false;
+            }
+            const size_t f32_size = wire_q8 ? n / 34 * 128 : n * 2;
+            rpc_wire_decode(wire_q8 ? RPC_WIRE_Q8_0 : RPC_WIRE_BF16, set_tensor_buf.data(), n, set_tensor_f32_buf.data(), f32_size);
+            const size_t f32_offset = wire_q8 ? offset + done / 34 * 128 : offset + done * 2;
+            ggml_backend_tensor_set(tensor, set_tensor_f32_buf.data(), f32_offset, f32_size);
+            done += n;
+        }
         return true;
     }
 
@@ -2356,6 +2479,20 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
              rpc_log_format_size(request.size).c_str());
 
     response.resize(request.size, 0);
+    if (request.flags & 1) {
+        std::vector<uint8_t> f32(request.size);
+        ggml_backend_tensor_get(tensor, f32.data(), request.offset, request.size);
+        response.resize(request.size / 2);
+        ggml_fp32_to_bf16_row((const float *) f32.data(), (ggml_bf16_t *) response.data(), (int64_t) (request.size / 4));
+        return true;
+    }
+    if (request.flags & 2) {
+        std::vector<uint8_t> f32(request.size);
+        ggml_backend_tensor_get(tensor, f32.data(), request.offset, request.size);
+        response.resize(request.size / 128 * 34);
+        quantize_row_q8_0_ref((const float *) f32.data(), (block_q8_0 *) response.data(), (int64_t) (request.size / 4));
+        return true;
+    }
     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
     return true;
 }
