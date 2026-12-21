@@ -99,6 +99,22 @@ Findings:
   SWA/global FlashAttention microbench, QKV/gate+up fusion. These are next only after the n=4
   decision.
 
+### Result (2026-12-21): live trace + integrated prototype rejected end-to-end
+
+- Live perf-logger trace on `.104` (local Vulkan0, `-ts 570,430`, Muse Q5_K_XL+LoRA+DFlash2):
+  single stream uses n=2/4 (n=4 dominant); `-np 2` parallel uses n=7/8. Local matmuls are
+  mixed quant: q4_K 12.6%, q5_K 46.9%, q6_K 38.4%, q8_0 2.1% of logged matmul time.
+- Temporary `GGML_VK_Q5K_BATCH=1` prototype (original 176 B layout, v3 algorithm, 128 threads
+  = 4 wave32 subgroups, ROWS=8, N_TOK=4..8, no repack) passed all 94 Q5_K `test-backend-ops`
+  cases and 35/35 n=5/n=8 cases. Repeated-graph kernel comparison: n=4 0.496->0.455 ms (+9%),
+  n=7 0.775->0.607 ms (+22%), n=8 0.844->0.632 ms (+25%).
+- End-to-end Muse A/B (same prompt/seed, 160 output tokens): single 15.00 -> 15.13 tg (+0.9%);
+  parallel a 11.07 -> 11.02, b 13.52 -> 13.77; acceptance unchanged. **Gate failed** because
+  local `.104` q5_K is only ~9% of wall time and RPC layer split/remote compute dominates.
+- Prototype reverted; no llama.cpp code change kept; `bench/vk_fused/RESULTS.md` records the
+  negative result. Next levers are RPC transport/balance and critical-path attention, not
+  local Q5_K kernels.
+
 ---
 
 ## 1. Mission and hard constraints
@@ -1108,6 +1124,22 @@ Key upstream issues/PRs to revisit:
   `n_max=3` max batch width 8 (one slot 1-4). Therefore custom n=4-8 is relevant; next concrete
   step is live target batch-width confirmation + prototype repacked kernel in `ggml-vulkan`
   behind env/BC-250 flag. Updated `bench/vk_fused/RESULTS.md`.
+
+### 2026-12-21 — live batch-width trace and integrated Q5_K batch kernel rejected
+
+- Ran real Muse server on `.104` with `GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=1000000`
+  (single and two parallel requests): single target batch n=2/4 (n=4 dominant, no n=3);
+  parallel n=7/8. Local Vulkan matmul mix: q4_K 12.6%, q5_K 46.9%, q6_K 38.4%, q8_0 2.1%.
+- Integrated a temporary `GGML_VK_Q5K_BATCH` prototype in `ggml-vulkan`: original 176 B Q5_K
+  layout, 128 threads (4 wave32 subgroups), ROWS=8, N_TOK=4..8; forced subgroup size 32.
+  All 94 Q5_K `test-backend-ops` cases passed; n5/n8 subset 35/35 passed.
+- Fair repeated-graph kernel gains: n=4 0.496->0.455 ms (+9%), n=7 0.775->0.607 ms (+22%),
+  n=8 0.844->0.632 ms (+25%). End-to-end Muse A/B (160 tokens): single 15.00->15.13 tg
+  (+0.9%), parallel 11.07->11.02 / 13.52->13.77; acceptance unchanged (0.642/0.717).
+- Local `.104` q5_K is only ~9% of wall time (RPC layer split dominates); prototype reverted,
+  no llama.cpp code change kept. Recorded in `bench/vk_fused/RESULTS.md` and FLOW section 0.
+- Earlier n=4 +17-22% table entries compared kernel-only reps with single-dispatch sync
+  overhead; corrected conclusion is the integrated gain above.
 
 ### Earlier history (compressed)
 

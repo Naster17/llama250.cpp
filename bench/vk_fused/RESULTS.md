@@ -86,3 +86,35 @@ implemented; there is no obvious headroom in that path without matrix accelerato
   single stream, up to 8 with two slots), then prototype the v6 repacked kernel for N=1..8
   behind an env/BC-250 flag in `ggml-vulkan`; A/B `test-backend-ops` Q5_K and Muse tg. If single
   stream is dominated by n=1–2, the gain is small; two-stream `-np 2` is the main payoff.
+
+## Follow-up (2026-12-21): live batch trace + integrated prototype rejected
+
+Live `GGML_VK_PERF_LOGGER=1 GGML_VK_PERF_LOGGER_FREQUENCY=1000000` trace of the real Muse
+Q5_K_XL + LoRA + DFlash2 server on `.104` (local Vulkan0 only, `-ts 570,430`):
+- single request: verification batch is **n=2 or n=4** (n=4 dominant, no n=3 in the trace);
+- two parallel requests (`-np 2`): batch is **n=7 or n=8** (mixed draft lengths);
+- local Vulkan matmuls are a **mixed quant model**, not pure Q5_K:
+  q4_K 12.6%, **q5_K 46.9%**, q6_K 38.4%, q8_0 2.1% of logged matmul time (single stream).
+
+A temporary `GGML_VK_Q5K_BATCH` prototype (original 176 B layout, 128 threads = 4 wave32
+subgroups, `ROWS=8`, `N_TOK=4..8`, no repack) was integrated into `ggml-vulkan`:
+- `test-backend-ops`: all 94 Q5_K cases passed; n=5/n=8 subset 35/35 passed.
+- Same-backend repeated-graph measurement (amortizes launch/sync properly):
+  n=4 0.496 → 0.455 ms (**+9%**), n=7 0.775 → 0.607 ms (**+22%**),
+  n=8 0.844 → 0.632 ms (**+25%**).
+- End-to-end Muse (`-c 65536`, 160 output tokens, same prompt/seed):
+  single 15.00 → 15.13 tg (+0.9%); parallel a 11.07 → 11.02, b 13.52 → 13.77;
+  draft acceptance unchanged (0.642 / 0.717). No measurable speedup.
+- Why: the local `.104` q5_K kernel is only roughly **9% of wall time** (166 × ~0.455 ms ≈
+  75 ms per 12-token run at ~15 tg); layer-split RPC (`-ts 570,430`) and remote compute
+  dominate. Earlier "+17-22% at n=4" figures compared kernel-only reps against a single
+  dispatch that includes graph/sync overhead; the fair integrated gain for original layout
+  at n=4 is +9%, and even a repacked v6 (+~18% at n=4, +2.3% weight memory) would yield only
+  ~1.6% end-to-end.
+
+**Decision:** the n=4..8 kernel meets the isolated n>=7 kernel gate but **fails the
+end-to-end 10-15% gate**. Prototype reverted; no llama.cpp code change kept. Further local
+Q5_K kernel work is not worthwhile for the RPC layer-split workload. The remaining wall-time
+levers are RPC transport/remote-compute balance (e.g. 2.5GbE or reduced RPC serialization),
+all-quant local kernels on both hosts only as a <2% incremental item, and SWA/global
+attention if it can be shown to be on the critical path.
