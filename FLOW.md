@@ -15,6 +15,47 @@ older entries unless they are proven wrong, in which case correct them explicitl
 
 ---
 
+## 0. Active project (2026-12-21): BC-250 fused Vulkan kernel microbench
+
+**Goal:** determine whether hand-written Vulkan compute kernels specialized for the BC-250
+(gfx1013, RDNA1, 40 CU, wave32, FP16, no INT8 dot / no coopmat2, 16 GiB UMA) can beat the
+current `ggml-vulkan` kernels on the real Muse-Glimmer Q5_K_XL + rank-1 LoRA workload, and
+integrate only measured winners into `ggml-vulkan` (preferred) or a narrow Muse runner if the
+gain is large and repeatable.
+
+**Work items, in priority order:**
+1. **Q5_K dequant+FMA matmul** — prefill shapes `m=19968 n=512 k=6656` and
+   `m=6656 n=512 k=19968`, decode `n=1` and `n=4`; custom RDNA1 workgroup/tile/weight layout.
+2. **Fused rank-1 LoRA + Q5_K matmul** — `W*x + B*(A*x)` in one shader (no extra matmul
+   dispatch/scale/add); Muse LoRA has 105 F32 rank-1 adapters, currently costs ~8-10% tg.
+3. **Fused dense ops where they clear the gate** — QKV and gate+up+SwiGLU fusion in the matmul
+   shader if the shapes make it simple; SWA-2048 + global FlashAttention for the gfx1013
+   scalar/no-coopmat path after matmul+LoRA is measured.
+4. **Graph/command-buffer overhead** — only after kernel wins are confirmed; measure and
+   quantify dispatch savings (expected single digits %).
+
+**Method / decision gate:**
+- Build a standalone Vulkan C/C++ + GLSL microbench first in `/tmp/opencode/vk_fused`
+  (source archived in repo only if it wins), runs on `.104`/`.105` Vulkan0 gfx1013, validates
+  every kernel against a CPU reference, and reports repeated timings with warm buffers.
+- Compare against the current llama.cpp/ggml-vulkan path on the exact same matrices (small
+  C++ bench using the repo `libggml` + Vulkan backend, or equivalent exact op timing).
+- **Gate:** if custom fused Q5_K matmul is at least **+15-20%** faster than llama.cpp's main
+  matmul, add it to `ggml-vulkan` behind a BC-250/RDNA1 path or env flag, run
+  `test-backend-ops` Q5_K and end-to-end Muse A/B. If only **2-5%**, do not integrate and
+  keep patching llama.cpp.
+- Correctness rule: same quantized values and outputs within tight FP16 accumulation
+  tolerance; no quality regressions; both hosts rebuilt when `ggml-vulkan` changes.
+- No ROCm or raw PM4 path on BC-250; RADV/Vulkan + glslc is the practical route (toolchain
+  confirmed on both hosts). Qwen4 MoE/PLE/hybrid is out of scope until Muse matmul+LoRA wins.
+
+**Starting point (baseline):** Muse Q5_K_XL + LoRA single-stream text 14.8-15.6 tg,
+code 16.5 tg; no-LoRA Q5 16.7-17.0 tg; profile 64k: `MUL_MAT` 192.5 s / 235.5 s (82%),
+`FLASH_ATTN` 38.3 s (16%). First checkpoint = Q5_K scalar baseline + optimized kernel + CPU
+reference + llama.cpp comparison table.
+
+---
+
 ## 1. Mission and hard constraints
 
 Goal: get the best real prompt-processing (pp) and token-generation (tg) performance out of two
@@ -971,6 +1012,21 @@ Key upstream issues/PRs to revisit:
   `-ts 430,570`), drop/merge LoRA offline (`llama-export-lora` outputs F16 then requantization —
   quality check needed; not done), or avoid two concurrent streams when benchmarking per-stream speed.
   Keep DFlash2 `n_max=3 p_min=0.1` adaptive on, `-ts 570,430`, `-b 4096 -ub 512`.
+
+### 2026-12-21 — active goal switched to fused Vulkan kernel microbench
+
+- User set the next objective: test whether hand-written gfx1013/RDNA1 Vulkan fused kernels
+  (Q5_K dequant+FMA, rank-1 LoRA folded into matmul, eventually QKV/gate+up and SWA/global
+  FlashAttention) beat current `ggml-vulkan` on Muse Q5_K_XL + LoRA, then integrate winners
+  into `ggml-vulkan` (or a narrow Muse runner only if justified).
+- Added section 0 with scope, work items, microbench plan (`/tmp/opencode/vk_fused`), CPU
+  reference validation, exact-matrix llama.cpp comparison, and the +15-20% integration gate /
+  revert-if-2-5% rule.
+- Toolchain check on `.104`/`.105`: `glslc`, `glslangValidator`, Vulkan headers, `vulkaninfo`,
+  GCC/G++ 15.2 are present; both hosts have `libggml-vulkan.so`.
+- First execution step: standalone Vulkan C/C++ microbench for Q5_K scalar baseline vs tuned
+  RDNA1 kernel, CPU reference, then LoRA fused variant; compare with ggml-vulkan on
+  `m=19968 n=512 k=6656`, `m=6656 n=512 k=19968`, and decode n=1/n=4.
 
 ### Earlier history (compressed)
 
