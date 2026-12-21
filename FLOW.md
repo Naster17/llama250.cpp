@@ -83,8 +83,12 @@ Findings:
   transactions/latency (`qs`-only 0.263 ms, split streams 0.267 ms, vectorized stream 0.28 ms),
   and once loads are vectorized the scalar unpack/cvt/FMA issue rate limits at ~0.27 ms.
 - **n=4 wins ~22%** with 4 rows x 4 tokens per wave (weights read once, activation/dot
-  factorized over the row batch) and the pair+qh repacked layout. This matches speculative
-  decode with `n_max=3` (1+3 target columns) used by Muse DFlash2.
+  factorized over the row batch) and the pair+qh repacked layout. Batch-width sweep on the same
+  single-dispatch harness: n=1 0.284 vs 0.313 ms (-10%), n=2 0.323 vs 0.322 (~0%), n=3 0.381 vs
+  0.344 (+10%), n=4 0.477 vs 0.370 (+22%), n=6 0.682 vs 0.490 (+28%), n=8 0.811 vs 0.577 (+29%),
+  n=9 ggml falls back to mul_mm (1.169 ms). The server target model processes `1+n_draft` tokens
+  per active slot per round: single stream with DFlash2 `n_max=3` -> n=3..4; two active slots
+  (`-np 2`) -> up to n=8. Two-stream `-np 2` is where the custom kernel gains most (+22-29%).
 - **Gate decision:** do not replace general MUL_MAT/engine. The main n=1/prefill gate is not met;
   the n=4 speculative-decode gate is met. Next: verify in a real Muse DFlash2 trace that target
   `MUL_MAT` is predominantly n=4, then prototype the v6 repacked n=4 kernel behind an
@@ -1090,6 +1094,20 @@ Key upstream issues/PRs to revisit:
   and optional `ggml-vulkan` n=4 prototype behind env flag. LoRA fusion is still open.
 - Committed microbench sources + `RESULTS.md` + `README.md`; no llama.cpp code change, hosts
   unchanged (already at docs HEAD `4d964c2f0` code `0752219ac`).
+
+### 2026-12-21 — batch-width sweep confirms n=4..8 gains
+
+- Extended `ggml_ref.cpp` shapes and compiled v6 for N_TOK=2,3,6,8 (R4 unless noted), all
+  CPU-validated (`max_rel` 6e-6..1.2e-4):
+  - n=2: ggml 0.323 ms, custom 0.322 ms (R4; R2 0.348) -> ~0%;
+  - n=3: ggml 0.381 ms, custom 0.344 ms -> +10%;
+  - n=6: ggml 0.682 ms, custom 0.490 ms -> +28%;
+  - n=8: ggml 0.811 ms, custom 0.577 ms -> +29%;
+  - n=9: ggml 1.169 ms (falls back to mul_mm, > `mul_mat_vec_max_cols=8`).
+- Server `handle_last_sampled_token` adds sampled + `spec_draft` per active slot; `-np 2`,
+  `n_max=3` max batch width 8 (one slot 1-4). Therefore custom n=4-8 is relevant; next concrete
+  step is live target batch-width confirmation + prototype repacked kernel in `ggml-vulkan`
+  behind env/BC-250 flag. Updated `bench/vk_fused/RESULTS.md`.
 
 ### Earlier history (compressed)
 
