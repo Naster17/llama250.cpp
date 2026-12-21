@@ -1,7 +1,7 @@
-From 81bf166bf618e1ff18a6b35152420c9581ce9f83 Mon Sep 17 00:00:00 2001
+From ae55bf211bf17f5e1de44f0462f196e2ac30348f Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH] vulkan : split K for skinny partial-N matmuls
+Subject: [PATCH 02/23] vulkan : split K for skinny partial-N matmuls
 
 On RDNA1 devices without coopmat, a skinny output with a partial N tile can
 fill only about one wave. Split K once when the tile count does not cover
@@ -14,7 +14,7 @@ Assisted-by: pi
  1 file changed, 13 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index dee7b3496..0898ec468 100644
+index f124593eb..bfa299e26 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -7527,6 +7527,19 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
@@ -37,6 +37,3 @@ index dee7b3496..0898ec468 100644
      // Each split starts on a 256-value boundary; keep the last split nonempty.
      while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(uint64_t(k), split_k), 256) * (split_k - 1) >= k) {
          --split_k;
--- 
-2.56.1
-

@@ -1,7 +1,8 @@
-From 3fd61cb8937a89602c413b19533aad5ccaaa1672 Mon Sep 17 00:00:00 2001
+From 9a4bd46ee18668986e47b7bd1ff46b931c054031 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH] rpc : fix async graph lifetime and internal op serialization
+Subject: [PATCH 01/23] rpc : fix async graph lifetime and internal op
+ serialization
 
 Keep cached and uncached graph metadata and pairwise allreduce contexts
 alive until the server backends are synchronized. This fixes use-after-free
@@ -174,6 +175,3 @@ index 3b110be4e..ed59fa82e 100644
      return true;
  }
  
--- 
-2.56.1
-

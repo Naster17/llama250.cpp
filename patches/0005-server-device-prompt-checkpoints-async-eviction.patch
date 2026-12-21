@@ -1,8 +1,8 @@
-From 5bfb0b1c60634e1a7e9138073a390596d0101166 Mon Sep 17 00:00:00 2001
+From 640d2a06945293f232ea1e3ff55652dd3a5de3d5 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH] server : keep prompt checkpoints in device buffers with async
- eviction
+Subject: [PATCH 05/23] server : keep prompt checkpoints in device buffers with
+ async eviction
 
 Add --cache-ckpt-device (--cache-ckpt-vulkan) and -cvram / --cache-ckpt-vram
 to keep prompt checkpoints in Vulkan/RPC device buffers up to a configurable
@@ -23,7 +23,7 @@ Assisted-by: pi
  4 files changed, 263 insertions(+), 4 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 15c6fd6d9..7c34f851d 100644
+index ed4c98a81..c2d7d3c86 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1722,6 +1722,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -57,10 +57,10 @@ index 15c6fd6d9..7c34f851d 100644
          {"-cdisk", "--cache-disk"}, "PATH",
          "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
 diff --git a/common/common.h b/common/common.h
-index 67bfd9851..83084f6f4 100644
+index 115374018..a9faac1e7 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -687,6 +687,8 @@ struct common_params {
+@@ -689,6 +689,8 @@ struct common_params {
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
@@ -70,7 +70,7 @@ index 67bfd9851..83084f6f4 100644
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..c9f8a1d5d 100644
+index dffebc953..fe44455c4 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,9 +26,12 @@
@@ -385,6 +385,3 @@ index 3b905ac67..1ea956989 100644
  
      // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
      // TODO: slot files do not store it
--- 
-2.56.1
-

@@ -1,7 +1,7 @@
-From 477cdba130458880bf33eb6f36a3a9f6eed4dcf9 Mon Sep 17 00:00:00 2001
+From 5fc87ac18d9cd741eda2878c0d65c4937aa48f01 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Mon, 21 Dec 2026 18:38:16 +0100
-Subject: [PATCH] rpc : optional BF16 and Q8_0 activation wire
+Subject: [PATCH 22/23] rpc : optional BF16 and Q8_0 activation wire
 
 - GGML_RPC_WIRE_BF16 / GGML_RPC_WIRE_Q8_0 compress F32 split-boundary
   activations >= 64 KiB; weights and hash-cache transfers stay raw.
@@ -265,6 +265,3 @@ index ae0e31494..f9ac40850 100644
      ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
      return true;
  }
--- 
-2.56.1
-

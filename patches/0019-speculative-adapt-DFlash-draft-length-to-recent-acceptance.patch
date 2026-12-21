@@ -1,7 +1,8 @@
-From 98f1feacd80597a2dbb816be72047ed792a518b5 Mon Sep 17 00:00:00 2001
+From 1d64395172b700e016f29488a84e1520729dea93 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 00:51:01 +0100
-Subject: [PATCH] speculative : adapt DFlash draft length to recent acceptance
+Subject: [PATCH 19/23] speculative : adapt DFlash draft length to recent
+ acceptance
 
 Keep a per-sequence EMA of accepted draft tokens, submit the EMA rounded plus a small allowance on the next round, and clamp it to --spec-draft-n-min..--spec-draft-n-max. DFlash, DFlash2, DSpark and LiliCorr share the base. LLAMA_DFLASH_ADAPTIVE=0 restores the fixed block size.
 ---
@@ -9,7 +10,7 @@ Keep a per-sequence EMA of accepted draft tokens, submit the EMA rounded plus a 
  1 file changed, 50 insertions(+), 5 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 7258a1a38..c3b9e7c80 100644
+index 72982e470..ea97c2a26 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1015,6 +1015,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
@@ -123,6 +124,3 @@ index 7258a1a38..c3b9e7c80 100644
              const int32_t n_block_tokens = n_draft + 1;
              i_block_beg[seq_id] = batch.size();
              n_block    [seq_id] = n_block_tokens;
--- 
-2.56.1
-

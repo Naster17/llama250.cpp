@@ -1,7 +1,7 @@
-From 068ec071ccea1cc059d23ab2e4adbbc3b84ba79a Mon Sep 17 00:00:00 2001
+From 5d3df6fc8ec86ece27059ce55ae68af8e93fbce3 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Mon, 21 Dec 2026 19:50:18 +0100
-Subject: [PATCH] lora : scale rank intermediates instead of full deltas
+Subject: [PATCH 23/23] lora : scale rank intermediates instead of full deltas
 
 - build_lora_mm, build_lora_mm_id and embedding LoRA now apply the
   scalar adapter scale to the small [rank, ...] intermediate before the
@@ -15,7 +15,7 @@ Subject: [PATCH] lora : scale rank intermediates instead of full deltas
  1 file changed, 18 insertions(+), 15 deletions(-)
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 0605fadff..e4a1ff96a 100644
+index 21967fd74..8dc46a972 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1938,12 +1938,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
@@ -74,6 +74,3 @@ index 0605fadff..e4a1ff96a 100644
  
              cur = ggml_add(ctx0, cur, inpL_delta);
          }
--- 
-2.56.1
-

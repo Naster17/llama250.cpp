@@ -1,15 +1,15 @@
-From 0752219ac8f4d141fb87f157f557d8c4af9c9fd9 Mon Sep 17 00:00:00 2001
+From 99d02a754157fd44d8118bc1e860a4b48f7978f3 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Mon, 21 Dec 2026 02:22:33 +0100
-Subject: [PATCH] speculative : use uniform DFlash draft block length across
- parallel sequences
+Subject: [PATCH 21/23] speculative : use uniform DFlash draft block length
+ across parallel sequences
 
 ---
  common/speculative.cpp | 82 +++++++++++++++++++++++++++++++++---------
  1 file changed, 65 insertions(+), 17 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 8ce12da39..4325cb0bd 100644
+index bdacca054..5f38bebe4 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1218,6 +1218,25 @@ protected:
@@ -150,6 +150,3 @@ index 8ce12da39..4325cb0bd 100644
              i_block_beg[seq_id] = batch.size();
              n_block    [seq_id] = n_block_tokens;
              for (int32_t i = 0; i < n_block_tokens; ++i) {
--- 
-2.56.1
-

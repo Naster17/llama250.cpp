@@ -1,7 +1,7 @@
-From d0ec615281eb4ac5c94c8b0ac15466a21500d26f Mon Sep 17 00:00:00 2001
+From 6d5d11de621e0e1c329fcb9b0e8ce72a0b9d084c Mon Sep 17 00:00:00 2001
 From: Jeff Bolz <jbolz@nvidia.com>
 Date: Fri, 11 Dec 2026 10:37:30 -0600
-Subject: [PATCH] vulkan: faster get_rows for short rows
+Subject: [PATCH 12/23] vulkan: faster get_rows for short rows
 
 get_rows ran 512 invocations along one row, so short rows left most of
 the workgroup idle. Each get_rows pipeline now also has a shape with 16
@@ -66,7 +66,7 @@ index fa841cb61..8536969c4 100644
      vk_pipeline pipeline_acc_f32;
      vk_pipeline pipeline_set_f32;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 8d6b745d6..bcaecfe5b 100644
+index 631c951f5..3cdb1761d 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4147,67 +4147,68 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -199,7 +199,7 @@ index 8d6b745d6..bcaecfe5b 100644
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
  
      ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, sizeof(vk_matmul_reduce_push_constants), {256 * 4, 1, 1}, {}, 1);
-@@ -12148,19 +12149,30 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
+@@ -12165,19 +12166,30 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
  vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op) {
      switch (op) {
      case GGML_OP_GET_ROWS:
@@ -380,6 +380,3 @@ index 1a427fa80..2a44ae98e 100644
  
      // Qwen3.8 27B: PAD of the decode row and of a batch
      for (int n : {1, 4, 512}) {
--- 
-2.56.1
-
