@@ -442,6 +442,7 @@ struct llama_file::impl {
 #endif
 
     void init_fp(const char * mode) {
+        writable = std::strchr(mode, 'w') != nullptr || std::strchr(mode, '+') != nullptr;
         fp = ggml_fopen(fname.c_str(), mode);
         if (fp == NULL) {
             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
@@ -641,6 +642,7 @@ struct llama_file::impl {
     FILE * fp{};
     size_t size{};
     bool owns_fp = true;
+    bool writable = false;
 };
 
 llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
@@ -681,6 +683,20 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+
+void llama_file::fadvise_dontneed() const {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (pimpl->fd == -1 && pimpl->fp && pimpl->writable) {
+        std::fflush(pimpl->fp);
+    }
+    const int fd = file_id();
+    if (fd >= 0) {
+        if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)) {
+            LLAMA_LOG_DEBUG("%s: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n", __func__, strerror(errno));
+        }
+    }
+#endif
+}
 
 // llama_mmap
 
@@ -801,6 +817,23 @@ struct llama_mmap::impl {
         }
 #endif
         return ok;
+    }
+
+    bool prefetch(size_t first, size_t last) {
+#if defined(POSIX_MADV_WILLNEED)
+        if (!page_align(first, last)) {
+            return false;
+        }
+        if (posix_madvise((char *) addr + first, last - first, POSIX_MADV_WILLNEED)) {
+            LLAMA_LOG_DEBUG("posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n", strerror(errno));
+            return false;
+        }
+        return true;
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return false;
+#endif
     }
 
     bool populate(size_t first, size_t last) {
@@ -1012,6 +1045,7 @@ void * llama_mmap::addr() const { return pimpl->addr; }
 
 bool llama_mmap::populate(size_t first, size_t last) { return pimpl->populate(first, last); }
 bool llama_mmap::evict(size_t first, size_t last) { return pimpl->evict(first, last); }
+bool llama_mmap::prefetch(size_t first, size_t last) { return pimpl->prefetch(first, last); }
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)

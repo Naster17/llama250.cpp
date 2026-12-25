@@ -87,8 +87,9 @@ struct server_prompt_cache_state {
     size_t size() const {
         size_t res = data.size();
 
+        // device and disk payloads are accounted for separately; only host memory counts here
         for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt->size();
+            res += ckpt->host_size();
         }
 
         return res;

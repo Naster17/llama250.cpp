@@ -4736,6 +4736,7 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char * 
     }
 
     try {
+        const int64_t t_start = ggml_time_us();
         std::unique_ptr<llama_file> file;
         if (offset == 0) {
             file = std::make_unique<llama_file>(filepath, "wb");
@@ -4748,9 +4749,13 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char * 
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
         state_seq_write_data(io, seq_id, flags);
-        return io.n_bytes();
+        const size_t n = io.n_bytes();
+        file->fadvise_dontneed();
+        LLAMA_LOG_INFO("%s: wrote sequence state to '%s' (seq_id = %d, offset = %zu, %.3f MiB, %.2f ms)\n",
+                __func__, filepath, (int) seq_id, offset, n / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        return n;
     } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: error writing sequence state file: %s\n", __func__, err.what());
+        LLAMA_LOG_ERROR("%s: error writing sequence state file '%s': %s\n", __func__, filepath, err.what());
         return 0;
     }
 }
@@ -4761,6 +4766,7 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char * 
     }
 
     std::unique_ptr<llama_io_read_i> io;
+    const int64_t t_start = ggml_time_us();
     try {
         llama_file file(filepath, "rb");
         if (offset > file.size() || size > file.size() - offset) {
@@ -4782,12 +4788,15 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char * 
         if (n != size) {
             throw std::runtime_error("sequence state size mismatch");
         }
+        file.fadvise_dontneed();
+        LLAMA_LOG_INFO("%s: read sequence state from '%s' (seq_id = %d, offset = %zu, %.3f MiB, %.2f ms)\n",
+                __func__, filepath, (int) seq_id, offset, n / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
         return n;
     } catch (const std::exception & err) {
         if (io) {
             io->discard();
         }
-        LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
+        LLAMA_LOG_ERROR("%s: error loading sequence state file '%s': %s\n", __func__, filepath, err.what());
         return 0;
     }
 }
@@ -6194,6 +6203,7 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
     }
 
     try {
+        const int64_t t_start = ggml_time_us();
         std::unique_ptr<llama_file> file;
         if (offset == 0) {
             file = std::make_unique<llama_file>(filepath, "wb");
@@ -6237,9 +6247,12 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
             }
             pos += chunk.size;
         }
+        file->fadvise_dontneed();
+        LLAMA_LOG_INFO("%s: wrote device state to '%s' (offset = %zu, %.3f MiB, %.2f ms)\n",
+                __func__, filepath, offset, pos / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
         return pos;
     } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: error writing device state file: %s\n", __func__, err.what());
+        LLAMA_LOG_ERROR("%s: error writing device state file '%s': %s\n", __func__, filepath, err.what());
         return 0;
     }
 }

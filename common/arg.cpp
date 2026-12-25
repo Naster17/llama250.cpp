@@ -1831,6 +1831,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-autosave"},
+        {"--no-cache-disk-autosave"},
+        string_format("save idle slot states to the disk prompt cache automatically instead of waiting for shutdown (default: %s, requires --cache-disk)", params.cache_disk_autosave ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_disk_autosave = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_AUTOSAVE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-io-rate"}, "N",
+        string_format("limit background context checkpoint eviction writes to N MiB/s, to keep prompt processing smooth (default: %d, 0 - unlimited)", params.cache_io_rate_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-io-rate must be non-negative");
+            }
+            params.cache_io_rate_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_IO_RATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--shutdown-drain"}, "N",
+        string_format("on SIGINT/SIGTERM wait up to N seconds for in-flight requests to finish and save the context before exiting (default: %d, 0 - exit immediately)", params.shutdown_drain_sec),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("shutdown-drain must be non-negative");
+            }
+            params.shutdown_drain_sec = value;
+        }
+    ).set_env("LLAMA_ARG_SHUTDOWN_DRAIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
@@ -2890,6 +2918,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.lazy_tensor = value;
         }
     ).set_env("LLAMA_ARG_LAZY_TENSOR"));
+    add_opt(common_arg(
+        {"--load-readahead"}, "N",
+        string_format("prefetch the next N MiB of the mapped model file while loading, using asynchronous readahead (default: %d, 0 - disabled, requires mmap)", params.load_readahead_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("load-readahead must be non-negative");
+            }
+            params.load_readahead_mib = value;
+        }
+    ).set_env("LLAMA_ARG_LOAD_READAHEAD"));
     add_opt(common_arg(
         {"--lazy-evict"},
         "drop the page cache of lazy token embedding rows after each ubatch",

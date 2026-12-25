@@ -422,6 +422,11 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // last prompt state written by --cache-disk-autosave, to avoid writing it again
+    server_tokens::prompt_hash autosave_hash{};
+    size_t autosave_n_tokens = 0;
+    bool   autosave_valid    = false;
+
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
     int     id_task_donor  = -1;
@@ -468,7 +473,9 @@ struct server_slot {
             return false;
         }
 
-        SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        SLT_INF(*this, "saved prompt to RAM cache, n_tokens = %d, state = %.3f MiB (draft %.3f MiB), checkpoints = %zu, %.2f ms\n",
+                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
+                prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0);
 
         return true;
     }
@@ -1256,19 +1263,60 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // saves idle slot states to the disk cache without waiting for shutdown
+    void autosave_prompt_cache() {
+        if (!params_base.cache_disk_autosave || !prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return; // never compete with an active request
+            }
+        }
+
+        for (auto & slot : slots) {
+            const size_t n_tokens = slot.prompt.tokens.size();
+            if (n_tokens == 0 || n_tokens < (size_t) params_base.cache_disk_min_tokens) {
+                continue;
+            }
+
+            const auto hash = slot.prompt.tokens.get_hash();
+            if (slot.autosave_valid && slot.autosave_n_tokens == n_tokens &&
+                memcmp(slot.autosave_hash.data(), hash.data(), hash.size()) == 0) {
+                continue;
+            }
+
+            const int64_t t_start = ggml_time_us();
+            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+            slot.autosave_hash    = hash;
+            slot.autosave_n_tokens = n_tokens;
+            slot.autosave_valid   = true;
+            if (ok) {
+                SLT_INF(slot, "autosaved prompt to disk cache, n_tokens = %zu, %.2f ms\n",
+                        n_tokens, (ggml_time_us() - t_start) / 1000.0);
+            } else {
+                SLT_WRN(slot, "autosave to disk cache skipped, n_tokens = %zu\n", n_tokens);
+            }
+        }
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
             return;
         }
 
+        SRV_INF("flushing prompt cache to disk '%s'\n", params_base.cache_disk_path.c_str());
+
         for (auto & slot : slots) {
-            if (!slot.is_processing()) {
-                const bool saved = slot.prompt_save(*prompt_cache);
-                if (!saved && !slot.prompt.tokens.empty() && prompt_cache->disk) {
-                    // stream large live states directly to disk without a host copy
-                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
-                }
+            if (slot.prompt.tokens.empty()) {
+                continue;
+            }
+            const bool saved = slot.prompt_save(*prompt_cache);
+            if (!saved && prompt_cache->disk) {
+                // stream large live states directly to disk without a host copy
+                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
             }
         }
 
@@ -1886,9 +1934,32 @@ private:
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
+        queue_tasks.on_drain_check([this]() {
+            for (const auto & slot : slots) {
+                if (slot.is_processing() && !slot.audio_wait) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        queue_tasks.on_idle_tick([this]() {
+            autosave_prompt_cache();
+        });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+
+        if (params_base.cache_io_rate_mib > 0) {
+            SRV_INF("background context checkpoint writes limited to %d MiB/s\n", params_base.cache_io_rate_mib);
+        }
+        if (params_base.cache_disk_autosave) {
+            if (!prompt_cache || !prompt_cache->disk) {
+                SRV_WRN("%s", "--cache-disk-autosave requires --cache-disk, disabling\n");
+                params_base.cache_disk_autosave = false;
+            } else {
+                SRV_INF("%s", "disk prompt cache autosave enabled for idle slots\n");
+            }
+        }
 
         metrics.init();
 
@@ -2146,6 +2217,8 @@ private:
                 if (slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
+                } else if (prompt_cache->disk) {
+                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
                 }
 
                 if (params_base.kv_unified) {
@@ -2162,7 +2235,10 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (!slot.prompt_save(*prompt_cache) && prompt_cache->disk) {
+            // the state is too large for the RAM cache, stream it to disk so the new prompt can restore it
+            prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+        }
 
         const auto lora = get_task_lora(task);
 
@@ -3058,6 +3134,7 @@ private:
     }
 
     void ckpt_evict_loop() {
+        int64_t t_next_ckpt_us = 0;
         while (true) {
             std::shared_ptr<common_prompt_checkpoint> ckpt;
             {
@@ -3074,10 +3151,31 @@ private:
 
             const int64_t n_tokens = ckpt->get_n_tokens();
             const size_t before   = ckpt->device_size();
-            const int64_t t_start = ggml_time_us();
+            const size_t n_bytes  = ckpt->size();
             const bool to_disk = !params_base.cache_ckpt_disk_path.empty();
+
+            // pace background writes between checkpoints, without holding any checkpoint lock while waiting
+            if (to_disk && params_base.cache_io_rate_mib > 0 && t_next_ckpt_us > 0) {
+                const int64_t now = ggml_time_us();
+                if (now < t_next_ckpt_us) {
+                    std::unique_lock<std::mutex> lock(ckpt_evict_mutex);
+                    ckpt_evict_cv.wait_for(lock, std::chrono::microseconds(t_next_ckpt_us - now),
+                        [this]() { return ckpt_evict_stop; });
+                    if (ckpt_evict_stop) {
+                        break;
+                    }
+                }
+            }
+
+            const int64_t t_start = ggml_time_us();
             const bool ok = to_disk ? ckpt->spill_to_disk(params_base.cache_ckpt_disk_path) : ckpt->to_host();
             const size_t after = ckpt->device_size();
+
+            if (to_disk && params_base.cache_io_rate_mib > 0) {
+                const int64_t duration_us = (int64_t) ((double) n_bytes * 1000000.0 /
+                        ((double) params_base.cache_io_rate_mib * 1024.0 * 1024.0));
+                t_next_ckpt_us = std::max(t_next_ckpt_us, t_start + duration_us);
+            }
 
             {
                 std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
@@ -3085,9 +3183,14 @@ private:
             }
 
             if (ok) {
-                SRV_INF("moved context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
-                        to_disk ? "disk" : "host memory",
-                        n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
+                if (to_disk) {
+                    SRV_INF("moved context checkpoint to disk (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms), directory = '%s'\n",
+                            n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0,
+                            params_base.cache_ckpt_disk_path.c_str());
+                } else {
+                    SRV_INF("moved context checkpoint to host memory (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
+                            n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
+                }
             } else {
                 SRV_WRN("failed to move context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB still in device)\n",
                         to_disk ? "disk" : "host memory", n_tokens, (float) after / 1024 / 1024);
@@ -3645,6 +3748,17 @@ private:
             return false;
         }
 
+        if (queue_tasks.is_draining() &&
+            task.type != SERVER_TASK_TYPE_NEXT_RESPONSE &&
+            task.type != SERVER_TASK_TYPE_CANCEL &&
+            task.type != SERVER_TASK_TYPE_CONTROL &&
+            task.type != SERVER_TASK_TYPE_METRICS &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET) {
+            SRV_WRN("rejecting new task during shutdown drain, id_task = %d\n", task.id);
+            send_error(task, "server is shutting down", ERROR_TYPE_UNAVAILABLE);
+            return true;
+        }
+
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -3916,6 +4030,9 @@ private:
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
+                    SLT_INF(*slot, "saved slot to '%s' (n_tokens = %zu, %.3f MiB, %.2f ms)\n",
+                            filepath.c_str(), slot->prompt.tokens.size(),
+                            (nwrite + nwrite_ckpt + nwrite_dft) / (1024.0 * 1024.0), t_save_ms);
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
@@ -3985,6 +4102,9 @@ private:
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
+                    SLT_INF(*slot, "restored slot from '%s' (n_tokens = %zu, %.3f MiB, %.2f ms)\n",
+                            filepath.c_str(), slot->prompt.tokens.size(),
+                            (nread + nread_ckpt + nread_dft) / (1024.0 * 1024.0), t_restore_ms);
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
@@ -4229,6 +4349,7 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                autosave_prompt_cache();
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -5990,6 +6111,10 @@ void server_context::terminate() {
     impl->ckpt_evict_stop_thread();
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
+}
+
+void server_context::drain(int64_t timeout_ms) {
+    impl->queue_tasks.request_drain(timeout_ms);
 }
 
 llama_context * server_context::get_llama_context() const {

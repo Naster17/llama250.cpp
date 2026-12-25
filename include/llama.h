@@ -344,6 +344,8 @@ extern "C" {
         const char * lazy_tensor; // optional regex pattern of tensors to read on demand (requires mmap and lazy_mode != off)
         bool         lazy_evict;  // evict lazy token embedding rows from the page cache after use
 
+        uint32_t load_readahead_mib; // prefetch the next N MiB of the mapped model file while loading (0 = disabled)
+
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 

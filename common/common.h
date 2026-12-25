@@ -526,6 +526,7 @@ struct common_params {
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
     std::string lazy_tensor = ""; // optional regex pattern of tensors to read on demand
     bool lazy_evict = false;       // evict lazy token embedding rows from the page cache after use
+    int32_t load_readahead_mib = 0; // prefetch the next N MiB of the mapped model file while loading (0 = disabled)
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -703,6 +704,9 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    bool    cache_disk_autosave = false;     // save idle slot states to the disk cache without waiting for shutdown
+    int32_t cache_io_rate_mib = 0;           // throttled disk cache/checkpoint write rate in MiB/s, 0 = unlimited
+    int32_t shutdown_drain_sec = 0;          // seconds to finish in-flight requests on shutdown, 0 = immediate
 
     // llama-connect params
     bool        server_connect      = false;
@@ -1460,6 +1464,7 @@ struct common_prompt_checkpoint {
     std::vector<uint8_t> data_spec;
 
     size_t size() const;
+    size_t host_size() const;
     size_t tgt_size() const;
     size_t dft_size() const;
     size_t device_size() const;

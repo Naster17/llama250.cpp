@@ -1881,6 +1881,9 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // sliding prefetch window per file for --load-readahead: madvise(WILLNEED) issues asynchronous reads
+    std::vector<size_t> readahead_end(mappings.size(), 0);
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
@@ -1903,6 +1906,17 @@ bool llama_model_loader::load_all_data(
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
+            if (load_readahead_bytes > 0 && !lazy.has(cur)) {
+                size_t first = weight->offs;
+                const size_t end = std::min(mapping->size(), weight->offs + n_size + load_readahead_bytes);
+                if (end > readahead_end[weight->idx]) {
+                    first = std::max(first, readahead_end[weight->idx]);
+                    if (first < end) {
+                        mapping->prefetch(first, end);
+                        readahead_end[weight->idx] = end;
+                    }
+                }
+            }
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data

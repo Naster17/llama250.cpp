@@ -2101,6 +2101,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
+    ml.load_readahead_bytes = (size_t) params.load_readahead_mib * 1024 * 1024;
+    if (ml.load_readahead_bytes > 0) {
+        if (!ml.use_mmap) {
+            LLAMA_LOG_WARN("%s: --load-readahead requires mmap, ignoring\n", __func__);
+            ml.load_readahead_bytes = 0;
+        } else {
+            LLAMA_LOG_INFO("%s: load readahead enabled, window = %u MiB\n", __func__, params.load_readahead_mib);
+        }
+    }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -3436,6 +3445,7 @@ llama_model_params llama_model_default_params() {
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
         /*.lazy_tensor                 =*/ nullptr,
         /*.lazy_evict                  =*/ false,
+        /*.load_readahead_mib          =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
