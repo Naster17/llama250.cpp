@@ -15,6 +15,10 @@
 #include <iterator>
 #include <regex>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 //
 // server_prompt
 //
@@ -106,6 +110,9 @@ struct server_cache_disk_checkpoint {
 };
 static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
 
+// a full prompt state can be several GiB; do not rewrite it for a small token growth
+static constexpr size_t CACHE_DISK_SAVE_MIN_STEP_TOKENS = 8192;
+
 static std::string make_name(const std::string & compat, const server_tokens::prompt_hash & hash) {
     static const char hex[] = "0123456789abcdef";
 
@@ -137,6 +144,24 @@ static void consume_bytes(uint64_t & remaining, uint64_t size) {
 
 static void write_bytes(std::ofstream & out, const void * data, size_t size) {
     out.write((const char *) data, size);
+}
+
+// append bytes to an existing file and advance the expected offset
+static bool append_file_bytes(const fs::path & path, const void * data, size_t size, uint64_t & offset) {
+    if (size == 0) {
+        return true;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) {
+        return false;
+    }
+    out.write((const char *) data, (std::streamsize) size);
+    out.close();
+    if (!out.good()) {
+        return false;
+    }
+    offset += size;
+    return true;
 }
 
 static double mib_per_second(size_t bytes, int64_t t_us) {
@@ -419,37 +444,47 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         write_bytes(out, state.data.main.data(), state.data.main.size());
         write_bytes(out, state.data.drft.data(), state.data.drft.size());
 
-        for (const auto & ckpt : checkpoints) {
-            server_cache_disk_checkpoint ckpt_header;
-            ckpt_header.n_tokens  = ckpt->n_tokens;
-            ckpt_header.pos_min   = ckpt->pos_min;
-            ckpt_header.pos_max   = ckpt->pos_max;
-            ckpt_header.size_tgt  = ckpt->tgt_size();
-            ckpt_header.size_dft  = ckpt->dft_size();
-            ckpt_header.size_spec = ckpt->data_spec.size();
-
-            write_bytes(out, &ckpt_header, sizeof(ckpt_header));
-            if (ckpt_header.size_tgt > 0 && !ckpt->write_tgt(out)) {
-                SRV_ERR("failed to write target context checkpoint payload to '%s'\n", path.string().c_str());
-                out.close();
-                fs::remove(path_tmp, ec);
-                return false;
-            }
-            if (ckpt_header.size_dft > 0 && !ckpt->write_dft(out)) {
-                SRV_ERR("failed to write draft context checkpoint payload to '%s'\n", path.string().c_str());
-                out.close();
-                fs::remove(path_tmp, ec);
-                return false;
-            }
-            write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
-        }
-
         out.close();
         if (!out.good()) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
             fs::remove(path_tmp, ec);
             return false;
         }
+    }
+
+    uint64_t offset = sizeof(header) + header.size_tokens + header.size_main + header.size_drft;
+    for (const auto & ckpt : checkpoints) {
+        server_cache_disk_checkpoint ckpt_header;
+        ckpt_header.n_tokens  = ckpt->n_tokens;
+        ckpt_header.pos_min   = ckpt->pos_min;
+        ckpt_header.pos_max   = ckpt->pos_max;
+        ckpt_header.size_tgt  = ckpt->tgt_size();
+        ckpt_header.size_dft  = ckpt->dft_size();
+        ckpt_header.size_spec = ckpt->data_spec.size();
+
+        bool ok = append_file_bytes(path_tmp, &ckpt_header, sizeof(ckpt_header), offset);
+        if (ok && ckpt_header.size_tgt > 0) {
+            ok = ckpt->write_tgt_file(path_tmp.string(), offset);
+            offset += ckpt_header.size_tgt;
+        }
+        if (ok && ckpt_header.size_dft > 0) {
+            ok = ckpt->write_dft_file(path_tmp.string(), offset);
+            offset += ckpt_header.size_dft;
+        }
+        if (ok && ckpt_header.size_spec > 0) {
+            ok = append_file_bytes(path_tmp, ckpt->data_spec.data(), ckpt_header.size_spec, offset);
+        }
+        if (!ok) {
+            SRV_ERR("failed to write context checkpoint payload to '%s'\n", path.string().c_str());
+            fs::remove(path_tmp, ec);
+            return false;
+        }
+    }
+
+    if (offset != size_file || fs::file_size(path_tmp, ec) != size_file) {
+        SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
+        fs::remove(path_tmp, ec);
+        return false;
     }
 
     // a reader never sees a half written file
@@ -557,7 +592,11 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     return read(it, state);
 }
 
-bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq) {
+bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
+                                                 bool force, bool * skipped) {
+    if (skipped) {
+        *skipped = false;
+    }
     const auto & tokens = prompt.tokens;
     if (!ctx_tgt || tokens.empty()) {
         return false;
@@ -571,8 +610,44 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
         return false;
     }
 
-    const auto checkpoints = select_checkpoints(prompt);
     const std::string name = make_name(compat, tokens.get_hash());
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->name == name) {
+            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
+            touch(it);
+            return true;
+        }
+    }
+
+    if (!force) {
+        size_t best_prefix = 0;
+        for (const auto & entry : entries) {
+            const size_t n_cur = entry.tokens.size();
+            if (n_cur == 0 || n_cur > tokens.size()) {
+                continue;
+            }
+            if (tokens.get_common_prefix(entry.tokens) == n_cur) {
+                best_prefix = std::max(best_prefix, n_cur);
+            }
+        }
+        if (best_prefix > 0 && tokens.size() - best_prefix < CACHE_DISK_SAVE_MIN_STEP_TOKENS) {
+            if (skipped) {
+                *skipped = true;
+            }
+            SRV_INF(" - prompt on disk is recent enough, '%s' (saved %zu, new %zu tokens, step %zu), skipping\n",
+                    dir.string().c_str(), best_prefix, tokens.size(), CACHE_DISK_SAVE_MIN_STEP_TOKENS);
+            return true;
+        }
+    }
+
+    const auto checkpoints = select_checkpoints(prompt);
 
     const size_t size_main  = llama_state_seq_get_size_ext(ctx_tgt, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE);
     const size_t size_drft  = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -605,20 +680,6 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
                 size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return false;
-    }
-
-    common_file_lock lock(lock_path);
-    if (!lock.acquire()) {
-        return false;
-    }
-    refresh();
-
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->name == name) {
-            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
-            touch(it);
-            return true;
-        }
     }
 
     const int64_t t_start = ggml_time_us();
@@ -664,38 +725,38 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
         }
     }
 
-    {
-        std::ofstream out(path_tmp, std::ios::binary | std::ios::app);
-        for (const auto & ckpt : checkpoints) {
-            server_cache_disk_checkpoint ckpt_header;
-            ckpt_header.n_tokens  = ckpt->n_tokens;
-            ckpt_header.pos_min   = ckpt->pos_min;
-            ckpt_header.pos_max   = ckpt->pos_max;
-            ckpt_header.size_tgt  = ckpt->tgt_size();
-            ckpt_header.size_dft  = ckpt->dft_size();
-            ckpt_header.size_spec = ckpt->data_spec.size();
+    uint64_t offset = offset_ckpt;
+    for (const auto & ckpt : checkpoints) {
+        server_cache_disk_checkpoint ckpt_header;
+        ckpt_header.n_tokens  = ckpt->n_tokens;
+        ckpt_header.pos_min   = ckpt->pos_min;
+        ckpt_header.pos_max   = ckpt->pos_max;
+        ckpt_header.size_tgt  = ckpt->tgt_size();
+        ckpt_header.size_dft  = ckpt->dft_size();
+        ckpt_header.size_spec = ckpt->data_spec.size();
 
-            write_bytes(out, &ckpt_header, sizeof(ckpt_header));
-            if (ckpt_header.size_tgt > 0 && !ckpt->write_tgt(out)) {
-                SRV_ERR("failed to write target checkpoint payload to '%s'\n", path_tmp.string().c_str());
-                out.close();
-                fs::remove(path_tmp, ec);
-                return false;
-            }
-            if (ckpt_header.size_dft > 0 && !ckpt->write_dft(out)) {
-                SRV_ERR("failed to write draft checkpoint payload to '%s'\n", path_tmp.string().c_str());
-                out.close();
-                fs::remove(path_tmp, ec);
-                return false;
-            }
-            write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
+        bool ok = append_file_bytes(path_tmp, &ckpt_header, sizeof(ckpt_header), offset);
+        if (ok && ckpt_header.size_tgt > 0) {
+            ok = ckpt->write_tgt_file(path_tmp.string(), offset);
+            offset += ckpt_header.size_tgt;
         }
-        out.close();
-        if (!out.good() || offset_ckpt + header.size_checkpoints != fs::file_size(path_tmp, ec)) {
-            SRV_ERR("failed to append checkpoints to '%s'\n", path_tmp.string().c_str());
+        if (ok && ckpt_header.size_dft > 0) {
+            ok = ckpt->write_dft_file(path_tmp.string(), offset);
+            offset += ckpt_header.size_dft;
+        }
+        if (ok && ckpt_header.size_spec > 0) {
+            ok = append_file_bytes(path_tmp, ckpt->data_spec.data(), ckpt_header.size_spec, offset);
+        }
+        if (!ok) {
+            SRV_ERR("failed to append checkpoint payload to '%s'\n", path_tmp.string().c_str());
             fs::remove(path_tmp, ec);
             return false;
         }
+    }
+    if (offset != size_file || fs::file_size(path_tmp, ec) != size_file) {
+        SRV_ERR("failed to append checkpoints to '%s'\n", path_tmp.string().c_str());
+        fs::remove(path_tmp, ec);
+        return false;
     }
 
     fs::rename(path_tmp, path, ec);
@@ -804,26 +865,53 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
         const uint64_t offset_ckpt = offset_drft + header.size_drft;
 
         // the checkpoint section follows the state payload
-        in.seekg((std::streamoff) offset_ckpt, std::ios::beg);
-        if (!in) {
-            throw std::runtime_error("cannot seek to the checkpoint section");
+        // a hard link pins the cache inode without copying its checkpoint payloads
+        std::shared_ptr<common_checkpoint_file_ref> ckpt_owner;
+        if (header.n_checkpoints > 0 && header.size_checkpoints > 0) {
+            static std::atomic<uint64_t> link_id{1};
+            const uint64_t id = link_id.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+            const int pid = 0;
+#else
+            const int pid = (int) getpid();
+#endif
+            const fs::path link_path = dir / (".pin-" + std::to_string(pid) + "-" + std::to_string(id));
+            std::error_code ec_link;
+            fs::create_hard_link(path, link_path, ec_link);
+            if (!ec_link) {
+                ckpt_owner = std::make_shared<common_checkpoint_file_ref>();
+                ckpt_owner->path = link_path.string();
+                SRV_INF("linked checkpoint payloads '%s' -> '%s' (%.3f MiB)\n",
+                        path.c_str(), ckpt_owner->path.c_str(), header.size_checkpoints / (1024.0 * 1024.0));
+            } else {
+                SRV_WRN("failed to link checkpoint payloads from '%s': %s, copying them\n",
+                        path.c_str(), ec_link.message().c_str());
+            }
         }
 
-        // Checkpoints are copied to small side files so they can be restored later
-        // without allocating their payloads in host memory. The input stream is
-        // consumed sequentially: checkpoint header, target payload, draft payload, spec.
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         uint64_t remaining = header.size_checkpoints;
-        auto copy_payload = [&](uint64_t size, const char * suffix,
-                                std::shared_ptr<common_checkpoint_disk_file> & out) {
+        uint64_t pos = offset_ckpt;
+
+        auto make_payload = [&](uint64_t size, uint64_t payload_offset, const char * suffix) {
             if (size == 0) {
-                return true;
+                return std::shared_ptr<common_checkpoint_disk_file>();
             }
-            static std::atomic<uint64_t> counter{1};
-            const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
-            out = std::make_shared<common_checkpoint_disk_file>();
-            out->path = (dir / (".ckpt-" + std::to_string(id) + suffix)).string();
+            auto out = std::make_shared<common_checkpoint_disk_file>();
             out->size = size;
+            if (ckpt_owner) {
+                out->owner  = ckpt_owner;
+                out->offset = payload_offset;
+                return out;
+            }
+            // fallback for filesystems without hard links: copy the payload to a side file
+            static std::atomic<uint64_t> spill_id{1};
+            const uint64_t id = spill_id.fetch_add(1, std::memory_order_relaxed);
+            out->path = (dir / (".ckpt-" + std::to_string(id) + suffix)).string();
+            in.seekg((std::streamoff) payload_offset, std::ios::beg);
+            if (!in) {
+                throw std::runtime_error("cannot seek to a checkpoint payload");
+            }
             std::ofstream os(out->path, std::ios::binary | std::ios::trunc);
             if (!os) {
                 throw std::runtime_error("failed to create a checkpoint spill file");
@@ -833,24 +921,57 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
             uint64_t left = size;
             while (left > 0) {
                 const size_t n = (size_t) std::min<uint64_t>(left, buf.size());
-                read_bytes(in, buf.data(), n);
+                in.read(buf.data(), (std::streamsize) n);
+                if (!in) {
+                    throw std::runtime_error("cannot read a checkpoint payload");
+                }
                 os.write(buf.data(), (std::streamsize) n);
                 if (!os) {
                     throw std::runtime_error("failed to write a checkpoint spill file");
                 }
                 left -= n;
             }
+            os.close();
+            if (!os.good()) {
+                throw std::runtime_error("failed to write a checkpoint spill file");
+            }
             SRV_INF("copied checkpoint payload to '%s' (%.3f MiB)\n", out->path.c_str(), size / (1024.0 * 1024.0));
-            return true;
+            return out;
         };
 
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
             server_cache_disk_checkpoint ckpt_header;
-            consume_bytes(remaining, sizeof(ckpt_header));
+            if (sizeof(ckpt_header) > remaining) {
+                throw std::runtime_error("invalid checkpoint size");
+            }
+            in.seekg((std::streamoff) pos, std::ios::beg);
+            if (!in) {
+                throw std::runtime_error("cannot seek to a checkpoint header");
+            }
             read_bytes(in, &ckpt_header, sizeof(ckpt_header));
-            consume_bytes(remaining, ckpt_header.size_tgt);
-            consume_bytes(remaining, ckpt_header.size_dft);
-            consume_bytes(remaining, ckpt_header.size_spec);
+            pos += sizeof(ckpt_header);
+            remaining -= sizeof(ckpt_header);
+
+            if (ckpt_header.size_tgt > remaining) {
+                throw std::runtime_error("invalid checkpoint size");
+            }
+            const uint64_t offset_tgt = pos;
+            pos += ckpt_header.size_tgt;
+            remaining -= ckpt_header.size_tgt;
+
+            if (ckpt_header.size_dft > remaining) {
+                throw std::runtime_error("invalid checkpoint size");
+            }
+            const uint64_t offset_dft = pos;
+            pos += ckpt_header.size_dft;
+            remaining -= ckpt_header.size_dft;
+
+            if (ckpt_header.size_spec > remaining) {
+                throw std::runtime_error("invalid checkpoint size");
+            }
+            const uint64_t offset_spec = pos;
+            pos += ckpt_header.size_spec;
+            remaining -= ckpt_header.size_spec;
 
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
             ckpt->id_task  = -1;
@@ -858,10 +979,14 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
             ckpt->pos_min  = ckpt_header.pos_min;
             ckpt->pos_max  = ckpt_header.pos_max;
 
-            copy_payload(ckpt_header.size_tgt, ".tgt", ckpt->data_tgt_disk);
-            copy_payload(ckpt_header.size_dft, ".dft", ckpt->data_dft_disk);
+            ckpt->data_tgt_disk = make_payload(ckpt_header.size_tgt, offset_tgt, ".tgt");
+            ckpt->data_dft_disk = make_payload(ckpt_header.size_dft, offset_dft, ".dft");
             if (ckpt_header.size_spec > 0) {
                 ckpt->data_spec.resize(ckpt_header.size_spec);
+                in.seekg((std::streamoff) offset_spec, std::ios::beg);
+                if (!in) {
+                    throw std::runtime_error("cannot seek to a checkpoint spec payload");
+                }
                 read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
             }
             checkpoints.push_back(std::move(ckpt));
