@@ -8,6 +8,7 @@
 #include "../../src/llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -351,7 +352,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     header.size_drft     = state.data.drft.size();
 
     for (const auto & ckpt : checkpoints) {
-        header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
+        header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->tgt_size() + ckpt->dft_size() + ckpt->data_spec.size();
     }
 
     const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
@@ -396,13 +397,23 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
             ckpt_header.n_tokens  = ckpt->n_tokens;
             ckpt_header.pos_min   = ckpt->pos_min;
             ckpt_header.pos_max   = ckpt->pos_max;
-            ckpt_header.size_tgt  = ckpt->data_tgt.size();
-            ckpt_header.size_dft  = ckpt->data_dft.size();
+            ckpt_header.size_tgt  = ckpt->tgt_size();
+            ckpt_header.size_dft  = ckpt->dft_size();
             ckpt_header.size_spec = ckpt->data_spec.size();
 
             write_bytes(out, &ckpt_header, sizeof(ckpt_header));
-            write_bytes(out, ckpt->data_tgt.data(), ckpt->data_tgt.size());
-            write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
+            if (ckpt_header.size_tgt > 0 && !ckpt->write_tgt(out)) {
+                SRV_ERR("failed to write target context checkpoint payload to '%s'\n", path.string().c_str());
+                out.close();
+                fs::remove(path_tmp, ec);
+                return false;
+            }
+            if (ckpt_header.size_dft > 0 && !ckpt->write_dft(out)) {
+                SRV_ERR("failed to write draft context checkpoint payload to '%s'\n", path.string().c_str());
+                out.close();
+                fs::remove(path_tmp, ec);
+                return false;
+            }
             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
 
@@ -514,6 +525,337 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     SRV_TRC(" - found better prompt on disk with length %zu\n", it->tokens.size());
 
     return read(it, state);
+}
+
+bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq) {
+    const auto & tokens = prompt.tokens;
+    if (!ctx_tgt || tokens.empty()) {
+        return false;
+    }
+    if (!are_lora_equal(prompt.lora, lora)) {
+        stats.n_skips_lora++;
+        return false;
+    }
+    if (tokens.size() < (size_t) min_tokens) {
+        stats.n_skips_min_tokens++;
+        return false;
+    }
+
+    const auto checkpoints = select_checkpoints(prompt);
+    const std::string name = make_name(compat, tokens.get_hash());
+
+    const size_t size_main  = llama_state_seq_get_size_ext(ctx_tgt, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t size_drft  = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    if (size_main == 0 || (ctx_dft && size_drft == 0)) {
+        return false;
+    }
+
+    std::vector<char> tokens_data;
+    try {
+        tokens_data = tokens.serialize();
+    } catch (const std::exception & e) {
+        SRV_WRN("failed to serialize the prompt: %s\n", e.what());
+        return false;
+    }
+
+    server_cache_disk_header header;
+    header.n_tokens      = tokens.size();
+    header.n_checkpoints = checkpoints.size();
+    header.size_tokens   = tokens_data.size();
+    header.size_main     = size_main;
+    header.size_drft     = size_drft;
+
+    for (const auto & ckpt : checkpoints) {
+        header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->tgt_size() + ckpt->dft_size() + ckpt->data_spec.size();
+    }
+
+    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    if (limit_size > 0 && size_file > limit_size) {
+        stats.n_skips_quota++;
+        SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
+                size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return false;
+    }
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->name == name) {
+            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
+            touch(it);
+            return true;
+        }
+    }
+
+    const int64_t t_start = ggml_time_us();
+    const fs::path path     = dir / name;
+    const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
+    std::error_code ec;
+
+    {
+        std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            SRV_ERR("failed to create '%s'\n", path_tmp.string().c_str());
+            return false;
+        }
+        write_bytes(out, &header, sizeof(header));
+        write_bytes(out, tokens_data.data(), tokens_data.size());
+        out.close();
+        if (!out.good()) {
+            SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
+            fs::remove(path_tmp, ec);
+            return false;
+        }
+    }
+
+    const size_t offset_main = sizeof(header) + header.size_tokens;
+    const size_t offset_drft = offset_main + header.size_main;
+    const size_t offset_ckpt = offset_drft + header.size_drft;
+
+    if (llama_state_seq_get_data_file(ctx_tgt, path_tmp.string().c_str(), offset_main, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size_main) {
+        SRV_ERR("failed to stream the target state to '%s'\n", path_tmp.string().c_str());
+        fs::remove(path_tmp, ec);
+        return false;
+    }
+    if (ctx_dft) {
+        if (llama_state_seq_get_data_file(ctx_dft, path_tmp.string().c_str(), offset_drft, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size_drft) {
+            SRV_ERR("failed to stream the draft state to '%s'\n", path_tmp.string().c_str());
+            fs::remove(path_tmp, ec);
+            return false;
+        }
+    }
+
+    {
+        std::ofstream out(path_tmp, std::ios::binary | std::ios::app);
+        for (const auto & ckpt : checkpoints) {
+            server_cache_disk_checkpoint ckpt_header;
+            ckpt_header.n_tokens  = ckpt->n_tokens;
+            ckpt_header.pos_min   = ckpt->pos_min;
+            ckpt_header.pos_max   = ckpt->pos_max;
+            ckpt_header.size_tgt  = ckpt->tgt_size();
+            ckpt_header.size_dft  = ckpt->dft_size();
+            ckpt_header.size_spec = ckpt->data_spec.size();
+
+            write_bytes(out, &ckpt_header, sizeof(ckpt_header));
+            if (ckpt_header.size_tgt > 0 && !ckpt->write_tgt(out)) {
+                out.close();
+                fs::remove(path_tmp, ec);
+                return false;
+            }
+            if (ckpt_header.size_dft > 0 && !ckpt->write_dft(out)) {
+                out.close();
+                fs::remove(path_tmp, ec);
+                return false;
+            }
+            write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
+        }
+        out.close();
+        if (!out.good() || offset_ckpt + header.size_checkpoints != fs::file_size(path_tmp, ec)) {
+            SRV_ERR("failed to append checkpoints to '%s'\n", path_tmp.string().c_str());
+            fs::remove(path_tmp, ec);
+            return false;
+        }
+    }
+
+    fs::rename(path_tmp, path, ec);
+    if (ec) {
+        SRV_ERR("failed to rename '%s': %s\n", path_tmp.string().c_str(), ec.message().c_str());
+        fs::remove(path_tmp, ec);
+        return false;
+    }
+
+    server_prompt_cache_disk_entry entry;
+    entry.name   = name;
+    entry.size   = size_file;
+    entry.t_used = fs::last_write_time(path, ec);
+    llama_tokens packed(tokens_data.size() / sizeof(llama_token));
+    if (!packed.empty()) {
+        memcpy(packed.data(), tokens_data.data(), tokens_data.size());
+    }
+    entry.tokens = server_tokens::deserialize(packed, has_mtmd);
+
+    for (auto it = entries.begin(); it != entries.end();) {
+        const size_t n_cur = it->tokens.size();
+        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
+            it = remove(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (limit_size > 0) {
+        while (!entries.empty() && size() > limit_size - size_file) {
+            remove(entries.begin());
+            stats.n_evictions++;
+        }
+    }
+
+    entries.push_back(std::move(entry));
+    dir_mtime = fs::last_write_time(dir, ec);
+    stats.n_saves++;
+    stats.size_saved += size_file;
+    stats.t_save     += ggml_time_us() - t_start;
+    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
+    return true;
+}
+
+bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min,
+                                                 llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
+                                                 server_prompt & prompt_out, bool & found) {
+    found = false;
+    if (!ctx_tgt) {
+        return false;
+    }
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, f_keep_min);
+    if (it == entries.end()) {
+        return false;
+    }
+
+    if (limit_size > 0 && it->size > limit_size) {
+        SRV_WRN("skipping '%s': size %.3f MiB exceeds disk cache limit %.3f MiB\n",
+                it->name.c_str(), it->size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return false;
+    }
+
+    const int64_t t_start = ggml_time_us();
+    server_prompt prompt_new;
+    try {
+        std::ifstream in(dir / it->name, std::ios::binary);
+        if (!in) {
+            return false;
+        }
+        server_prompt_cache_disk_entry cur;
+        cur.name = it->name;
+        cur.size = it->size;
+        const auto header = read_header(in, compat, has_mtmd, cur);
+
+        const uint64_t state_size = header.size_main + header.size_drft + header.size_checkpoints;
+        if (limit_size > 0 && state_size > limit_size) {
+            SRV_WRN("skipping '%s': state size %.3f MiB exceeds disk cache limit %.3f MiB\n",
+                    it->name.c_str(), state_size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return false;
+        }
+        const bool has_drft = header.size_drft > 0;
+        if (has_drft != (ctx_dft != nullptr)) {
+            SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
+            return false;
+        }
+        found = true;
+
+        const uint64_t offset_main = sizeof(header) + header.size_tokens;
+        const uint64_t offset_drft = offset_main + header.size_main;
+        const uint64_t offset_ckpt = offset_drft + header.size_drft;
+
+        // the checkpoint section follows the state payload
+        in.seekg((std::streamoff) offset_ckpt, std::ios::beg);
+        if (!in) {
+            throw std::runtime_error("cannot seek to the checkpoint section");
+        }
+
+        // Checkpoints are copied to small side files so they can be restored later
+        // without allocating their payloads in host memory. The input stream is
+        // consumed sequentially: checkpoint header, target payload, draft payload, spec.
+        std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
+        uint64_t remaining = header.size_checkpoints;
+        auto copy_payload = [&](uint64_t size, const char * suffix,
+                                std::shared_ptr<common_checkpoint_disk_file> & out) {
+            if (size == 0) {
+                return true;
+            }
+            static std::atomic<uint64_t> counter{1};
+            const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
+            out = std::make_shared<common_checkpoint_disk_file>();
+            out->path = (dir / (".ckpt-" + std::to_string(id) + suffix)).string();
+            out->size = size;
+            std::ofstream os(out->path, std::ios::binary | std::ios::trunc);
+            if (!os) {
+                throw std::runtime_error("failed to create a checkpoint spill file");
+            }
+            static constexpr size_t buf_size = 1024 * 1024;
+            std::vector<char> buf(std::min<uint64_t>(buf_size, std::max<uint64_t>(1, size)));
+            uint64_t left = size;
+            while (left > 0) {
+                const size_t n = (size_t) std::min<uint64_t>(left, buf.size());
+                read_bytes(in, buf.data(), n);
+                os.write(buf.data(), (std::streamsize) n);
+                if (!os) {
+                    throw std::runtime_error("failed to write a checkpoint spill file");
+                }
+                left -= n;
+            }
+            return true;
+        };
+
+        for (uint64_t i = 0; i < header.n_checkpoints; i++) {
+            server_cache_disk_checkpoint ckpt_header;
+            consume_bytes(remaining, sizeof(ckpt_header));
+            read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+            consume_bytes(remaining, ckpt_header.size_tgt);
+            consume_bytes(remaining, ckpt_header.size_dft);
+            consume_bytes(remaining, ckpt_header.size_spec);
+
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->id_task  = -1;
+            ckpt->n_tokens = ckpt_header.n_tokens;
+            ckpt->pos_min  = ckpt_header.pos_min;
+            ckpt->pos_max  = ckpt_header.pos_max;
+
+            copy_payload(ckpt_header.size_tgt, ".tgt", ckpt->data_tgt_disk);
+            copy_payload(ckpt_header.size_dft, ".dft", ckpt->data_dft_disk);
+            if (ckpt_header.size_spec > 0) {
+                ckpt->data_spec.resize(ckpt_header.size_spec);
+                read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
+            }
+            checkpoints.push_back(std::move(ckpt));
+        }
+        if (remaining != 0) {
+            throw std::runtime_error("invalid checkpoint size");
+        }
+
+        if (header.size_main == 0 || llama_state_seq_set_data_file(ctx_tgt, (dir / it->name).string().c_str(), offset_main, header.size_main, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != header.size_main) {
+            throw std::runtime_error("failed to restore the target state");
+        }
+        if (has_drft && llama_state_seq_set_data_file(ctx_dft, (dir / it->name).string().c_str(), offset_drft, header.size_drft, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != header.size_drft) {
+            throw std::runtime_error("failed to restore the draft state");
+        }
+
+        prompt_new.tokens = std::move(cur.tokens);
+        prompt_new.checkpoints = std::move(checkpoints);
+        prompt_new.n_system = -1;
+        prompt_new.last_user_pos = -1;
+    } catch (const std::ios_base::failure & e) {
+        SRV_WRN("removing invalid '%s': %s\n", it->name.c_str(), e.what());
+        remove(it);
+        return false;
+    } catch (const std::bad_alloc & e) {
+        SRV_ERR("failed to allocate memory for '%s': %s\n", it->name.c_str(), e.what());
+        return false;
+    } catch (const std::exception & e) {
+        SRV_WRN("removing invalid '%s': %s\n", it->name.c_str(), e.what());
+        remove(it);
+        return false;
+    }
+
+    prompt_new.lora = lora;
+    prompt_out = std::move(prompt_new);
+
+    stats.n_loads++;
+    stats.size_loaded += it->size;
+    stats.t_load      += ggml_time_us() - t_start;
+    touch(it);
+    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), it->name.c_str());
+    return true;
 }
 
 bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
@@ -843,13 +1185,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
 
     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
-        server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+        bool found = false;
+        server_prompt prompt_disk;
+        const int64_t t_start = ggml_time_us();
+        const bool ok = disk->load_into_context(tokens_new, lcp_best, n_ctx_slot, f_keep_best,
+                                                ctx_tgt, ctx_dft, id_slot, prompt_disk, found);
+        if (found) {
+            if (!ok) {
+                SRV_WRN("%s", "failed to restore prompt from disk\n");
+                return false;
+            }
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-            state.prompt.lora = disk->lora;
-            lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
-            states.push_back(std::move(state));
-            it_found = std::prev(states.cend());
+            prompt_disk.lora = disk->lora;
+            if ((size_t) prompt_disk.tokens.get_common_prefix(tokens_new) == prompt_disk.tokens.size()) {
+                SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+            }
+            prompt = std::move(prompt_disk);
+            SRV_TRC("slot %d: prompt cache restore from disk took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+            return true;
         }
     }
 

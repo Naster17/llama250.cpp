@@ -1264,7 +1264,11 @@ private:
 
         for (auto & slot : slots) {
             if (!slot.is_processing()) {
-                slot.prompt_save(*prompt_cache);
+                const bool saved = slot.prompt_save(*prompt_cache);
+                if (!saved && !slot.prompt.tokens.empty() && prompt_cache->disk) {
+                    // stream large live states directly to disk without a host copy
+                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+                }
             }
         }
 
@@ -3071,7 +3075,8 @@ private:
             const int64_t n_tokens = ckpt->get_n_tokens();
             const size_t before   = ckpt->device_size();
             const int64_t t_start = ggml_time_us();
-            const bool ok = ckpt->to_host();
+            const bool to_disk = !params_base.cache_ckpt_disk_path.empty();
+            const bool ok = to_disk ? ckpt->spill_to_disk(params_base.cache_ckpt_disk_path) : ckpt->to_host();
             const size_t after = ckpt->device_size();
 
             {
@@ -3080,18 +3085,18 @@ private:
             }
 
             if (ok) {
-                SRV_INF("moved context checkpoint to host memory (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
+                SRV_INF("moved context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
+                        to_disk ? "disk" : "host memory",
                         n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
             } else {
-                SRV_WRN("failed to move context checkpoint to host memory (n_tokens = %" PRId64 ", %.3f MiB still in device)\n",
-                        n_tokens, (float) after / 1024 / 1024);
+                SRV_WRN("failed to move context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB still in device)\n",
+                        to_disk ? "disk" : "host memory", n_tokens, (float) after / 1024 / 1024);
             }
         }
     }
 
     void ckpt_evict_start() {
-        if (!params_base.cache_ckpt_device || params_base.cache_ckpt_device_mib <= 0 ||
-            !params_base.cache_disk_path.empty() || !params_base.slot_save_path.empty()) {
+        if (!params_base.cache_ckpt_device || params_base.cache_ckpt_device_mib <= 0) {
             return;
         }
         if (ckpt_evict_thread.joinable()) {
@@ -3102,8 +3107,9 @@ private:
             ckpt_evict_stop = false;
         }
         ckpt_evict_thread = std::thread([this]() { ckpt_evict_loop(); });
-        SRV_INF("context checkpoint device-to-host eviction thread started (limit = %d MiB)\n",
-                params_base.cache_ckpt_device_mib);
+        SRV_INF("context checkpoint device eviction thread started (limit = %d MiB, destination = %s)\n",
+                params_base.cache_ckpt_device_mib,
+                params_base.cache_ckpt_disk_path.empty() ? "host memory" : params_base.cache_ckpt_disk_path.c_str());
     }
 
     void ckpt_evict_stop_thread() {
@@ -3221,8 +3227,8 @@ private:
 
         if (projected + need_bytes <= limit) {
             if (n_queued > 0) {
-                SLT_INF(slot, "queued %zu oldest context checkpoint(s) for background move to host memory (device checkpoint limit = %d MiB)\n",
-                        n_queued, limit_mib);
+                SLT_INF(slot, "queued %zu oldest context checkpoint(s) for background move to %s (device checkpoint limit = %d MiB)\n",
+                        n_queued, params_base.cache_ckpt_disk_path.empty() ? "host memory" : "disk", limit_mib);
             }
             return true;
         }
@@ -3299,9 +3305,7 @@ private:
         // the per-device budget is exceeded the oldest checkpoints are moved
         // back to host memory on the background eviction thread.
         bool ckpt_on_device = params_base.cache_ckpt_device &&
-            params_base.cache_ckpt_device_mib != 0 &&
-            params_base.cache_disk_path.empty() &&
-            params_base.slot_save_path.empty();
+            params_base.cache_ckpt_device_mib != 0;
 
         size_t ckpt_need_bytes = 0;
         if (ckpt_on_device) {
@@ -3333,7 +3337,8 @@ private:
                 ckpt_need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
             }
 
-            // host checkpoints can grow with the context, keep a reserve for compute and prompt cache
+            // host checkpoints have a bounded size per checkpoint, also cap their
+            // total across all slots and the prompt cache to keep a memory reserve
             auto ckpt_fits = [&]() {
                 const size_t avail = llama_get_memory_available();
                 if (avail == 0) {
@@ -3341,7 +3346,26 @@ private:
                 }
                 const size_t reserve = std::max<size_t>(256ull * 1024 * 1024, avail / 4);
                 const size_t allowed = avail > reserve ? avail - reserve : 0;
-                return ckpt_need_bytes <= std::min<size_t>(allowed, 96ull * 1024 * 1024);
+                if (ckpt_need_bytes > 512ull * 1024 * 1024) {
+                    return false;
+                }
+                size_t host_bytes = 0;
+                auto add_host = [&](const server_prompt & prompt) {
+                    for (const auto & c : prompt.checkpoints) {
+                        if (c && !c->has_device() && !c->has_disk()) {
+                            host_bytes += c->tgt_size() + c->dft_size() + c->data_spec.size();
+                        }
+                    }
+                };
+                for (const auto & slot_i : slots) {
+                    add_host(slot_i.prompt);
+                }
+                if (prompt_cache) {
+                    for (const auto & state : prompt_cache->states) {
+                        add_host(state.prompt);
+                    }
+                }
+                return host_bytes + ckpt_need_bytes <= std::min<size_t>(allowed, 512ull * 1024 * 1024);
             };
 
             while (!ckpt_fits() && !slot.prompt.checkpoints.empty()) {
@@ -3439,8 +3463,27 @@ private:
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
+
+            const uint64_t n_tgt = cur.tgt_size();
+            ckpt_write(ofs, &n_tgt, sizeof(n_tgt), n_written);
+            if (n_tgt > 0) {
+                if (!cur.write_tgt(ofs)) {
+                    SLT_WRN(slot, "failed to write target context checkpoint payload to '%s'\n", filepath.c_str());
+                    return false;
+                }
+                n_written += n_tgt;
+            }
+
+            const uint64_t n_dft = cur.dft_size();
+            ckpt_write(ofs, &n_dft, sizeof(n_dft), n_written);
+            if (n_dft > 0) {
+                if (!cur.write_dft(ofs)) {
+                    SLT_WRN(slot, "failed to write draft context checkpoint payload to '%s'\n", filepath.c_str());
+                    return false;
+                }
+                n_written += n_dft;
+            }
+
             ckpt_write_buf(ofs, cur.data_spec, n_written);
         }
         ofs.flush();

@@ -4120,9 +4120,26 @@ public:
     }
 
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        write(temp_buffer.data(), temp_buffer.size());
+        // stream in slices so a save does not allocate a host buffer for a whole tensor
+        static constexpr size_t max_slice = 4 * 1024 * 1024;
+        if (temp_buffer.size() < std::min(size, max_slice)) {
+            temp_buffer.resize(std::min(size, max_slice));
+        }
+        const size_t align = std::max<size_t>(1, ggml_type_size(tensor->type));
+        size_t copied = 0;
+        while (copied < size) {
+            size_t n = std::min(temp_buffer.size(), size - copied);
+            n -= n % align;
+            if (n == 0) {
+                n = size - copied;
+            }
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + copied, n);
+            write(temp_buffer.data(), n);
+            copied += n;
+            if (copied < size) {
+                std::this_thread::yield();
+            }
+        }
     }
 
     size_t n_bytes() override {
@@ -4137,17 +4154,40 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    llama_io_read_file(llama_file * f, size_t max_size = SIZE_MAX) : file(f), size_limit(max_size) {}
 
     void read(void * dst, size_t size) override {
+        if (size > size_limit - size_read) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
         file->read_raw(dst, size);
         size_read += size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        read(temp_buffer.data(), size);
-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        if (size > size_limit - size_read) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        // stream in slices so a load does not allocate a host buffer for a whole tensor
+        static constexpr size_t max_slice = 4 * 1024 * 1024;
+        if (temp_buffer.size() < std::min(size, max_slice)) {
+            temp_buffer.resize(std::min(size, max_slice));
+        }
+        const size_t align = std::max<size_t>(1, ggml_type_size(tensor->type));
+        size_t copied = 0;
+        while (copied < size) {
+            size_t n = std::min(temp_buffer.size(), size - copied);
+            n -= n % align;
+            if (n == 0) {
+                n = size - copied;
+            }
+            read(temp_buffer.data(), n);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset + copied, n);
+            copied += n;
+            if (copied < size) {
+                std::this_thread::yield();
+            }
+        }
     }
 
     size_t n_bytes() override {
@@ -4157,6 +4197,7 @@ public:
 private:
     llama_file * file;
     size_t size_read = 0;
+    size_t size_limit = SIZE_MAX;
     std::vector<uint8_t> temp_buffer;
 };
 
@@ -4685,6 +4726,68 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char * filepath, size_t offset, llama_state_seq_flags flags) {
+    if (filepath == nullptr) {
+        return 0;
+    }
+
+    try {
+        std::unique_ptr<llama_file> file;
+        if (offset == 0) {
+            file = std::make_unique<llama_file>(filepath, "wb");
+        } else {
+            file = std::make_unique<llama_file>(filepath, "r+b");
+            file->seek(offset, SEEK_SET);
+        }
+
+        llama_io_write_file io(file.get());
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+        state_seq_write_data(io, seq_id, flags);
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error writing sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char * filepath, size_t offset, size_t size, llama_state_seq_flags flags) {
+    if (filepath == nullptr || size < sizeof(uint32_t) + sizeof(llama_seq_id)) {
+        return 0;
+    }
+
+    std::unique_ptr<llama_io_read_i> io;
+    try {
+        llama_file file(filepath, "rb");
+        if (offset > file.size() || size > file.size() - offset) {
+            throw std::runtime_error("state data is past the end of file");
+        }
+        file.seek(offset, SEEK_SET);
+        io = std::make_unique<llama_io_read_file>(&file, size);
+
+        uint32_t magic_read;
+        io->read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io->read(&seq_id_read, sizeof(seq_id_read));
+
+        const size_t n = state_seq_read_data(*io, seq_id, flags);
+        if (n != size) {
+            throw std::runtime_error("sequence state size mismatch");
+        }
+        return n;
+    } catch (const std::exception & err) {
+        if (io) {
+            io->discard();
+        }
+        LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
         return 0;
     }
 }
@@ -6017,6 +6120,24 @@ size_t llama_state_seq_set_data_device(llama_context * ctx, const uint8_t * src,
     return ctx->state_seq_set_data_device(seq_id, src, size, flags, device);
 }
 
+size_t llama_state_seq_get_data_file(llama_context * ctx, const char * filepath, size_t offset, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+    return ctx->state_seq_get_data_file(seq_id, filepath, offset, flags);
+}
+
+size_t llama_state_seq_set_data_file(llama_context * ctx, const char * filepath, size_t offset, size_t size, llama_seq_id dest_seq_id, llama_state_seq_flags flags) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    ctx->synchronize();
+    return ctx->state_seq_set_data_file(dest_seq_id, filepath, offset, size, flags);
+}
+
 size_t llama_state_seq_device_to_host(const void * device, const uint8_t * meta, size_t meta_size, uint8_t * dst, size_t size) {
     if (device == nullptr || dst == nullptr || size == 0) {
         return 0;
@@ -6060,6 +6181,67 @@ size_t llama_state_seq_device_to_host(const void * device, const uint8_t * meta,
     }
 
     return pos == size ? size : 0;
+}
+
+size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta, size_t meta_size, const char * filepath, size_t offset) {
+    if (device == nullptr || filepath == nullptr) {
+        return 0;
+    }
+
+    const auto * mbufs = (const llama_memory_buffers *) device;
+    if (mbufs->chunks.empty()) {
+        return 0;
+    }
+
+    try {
+        std::unique_ptr<llama_file> file;
+        if (offset == 0) {
+            file = std::make_unique<llama_file>(filepath, "wb");
+        } else {
+            file = std::make_unique<llama_file>(filepath, "r+b");
+            file->seek(offset, SEEK_SET);
+        }
+
+        static constexpr size_t slice_size = 1024 * 1024;
+        std::vector<uint8_t> buf(std::min<size_t>(slice_size, 16 * 1024 * 1024));
+        size_t pos = 0;
+
+        for (const auto & chunk : mbufs->chunks) {
+            if (chunk.is_meta) {
+                if (chunk.size > 0) {
+                    if (meta == nullptr || chunk.offset > meta_size || chunk.size > meta_size - chunk.offset) {
+                        return 0;
+                    }
+                    file->write_raw(meta + chunk.offset, chunk.size);
+                }
+            } else {
+                if (chunk.tensor == nullptr) {
+                    return 0;
+                }
+                buf.resize(std::min(slice_size, chunk.size));
+                const size_t align = std::max<size_t>(1, ggml_type_size(chunk.tensor->type));
+                size_t copied = 0;
+                while (copied < chunk.size) {
+                    size_t n = std::min(slice_size, chunk.size - copied);
+                    n -= n % align;
+                    if (n == 0) {
+                        n = chunk.size - copied;
+                    }
+                    ggml_backend_tensor_get(chunk.tensor, buf.data(), copied, n);
+                    file->write_raw(buf.data(), n);
+                    copied += n;
+                    if (copied < chunk.size) {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+            pos += chunk.size;
+        }
+        return pos;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error writing device state file: %s\n", __func__, err.what());
+        return 0;
+    }
 }
 
 void llama_state_seq_device_free(void * device) {

@@ -1791,6 +1791,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CKPT_VRAM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-ckpt-disk"}, "PATH",
+        "directory for context checkpoints evicted from device (Vulkan/RPC) buffers: write them directly to disk instead of host memory (default: disabled, requires --cache-ckpt-device and an existing directory)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_ckpt_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk"}, "PATH",
         "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {
