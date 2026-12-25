@@ -1,7 +1,7 @@
-From 5d6da1a7ba6ac7323f7b7ecb420efaa3bcb04349 Mon Sep 17 00:00:00 2001
+From 8a76784c4d537a3b7c756af795ecf402255008d1 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH 03/23] common : warm up full ubatch with diverse tokens
+Subject: [PATCH 03/20] common : warm up full ubatch with diverse tokens
 
 Warm up a full physical ubatch instead of only one or two tokens, using
 varied tokens rather than repeating one token (often EOS). This compiles the
@@ -14,10 +14,10 @@ Assisted-by: pi
  1 file changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index cfb4b299e..aa335e2ca 100644
+index dd0685d86..7f87c2e73 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2002,7 +2002,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -2058,7 +2058,23 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
              tmp.push_back(decoder_start_token_id);
          }
          if (llama_model_has_decoder(model)) {
@@ -42,3 +42,6 @@ index cfb4b299e..aa335e2ca 100644
              common_batch batch = common_batch_get_one(lctx, tmp);
              std::vector<float> zeros;
              common_batch_set_zero_state(batch, model, zeros);
+-- 
+2.56.1
+

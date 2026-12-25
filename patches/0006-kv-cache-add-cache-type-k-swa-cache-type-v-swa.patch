@@ -1,7 +1,7 @@
-From 49de59a579b8d6a8dc3d0c7df16a57ec2ed9021f Mon Sep 17 00:00:00 2001
+From e1c7b0b04625dcad5b8b21b7a8046f9f2133992c Mon Sep 17 00:00:00 2001
 From: Ali Sol <alisol@meta.com>
 Date: Fri, 18 Dec 2026 10:17:19 -0800
-Subject: [PATCH 06/23] kv-cache : add --cache-type-k-swa / --cache-type-v-swa
+Subject: [PATCH 06/20] kv-cache : add --cache-type-k-swa / --cache-type-v-swa
 
 Lets hybrid SWA models use a separate KV cache type for the sliding-window layers, e.g. Q4_1 for the 13 global layers of Muse Glimmer 1.5 and F16 for the 39 SWA layers:
   -ctk q4_1 -ctv q4_1 --cache-type-k-swa f16 --cache-type-v-swa f16
@@ -25,10 +25,10 @@ Lets hybrid SWA models use a separate KV cache type for the sliding-window layer
  16 files changed, 173 insertions(+), 16 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index c2d7d3c86..09f0ae520 100644
+index 5feb6b15c..ca3d5272c 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2533,6 +2533,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2575,6 +2575,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_type_v = kv_cache_type_from_str(value);
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
@@ -60,10 +60,10 @@ index c2d7d3c86..09f0ae520 100644
          {"--hellaswag"},
          "compute HellaSwag score over random tasks from datafile supplied with -f",
 diff --git a/common/common.cpp b/common/common.cpp
-index 25fee85ab..216b60f91 100644
+index 8611dc1bf..5b10f9423 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2256,6 +2256,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2312,6 +2312,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
@@ -73,7 +73,7 @@ index 25fee85ab..216b60f91 100644
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 diff --git a/common/common.h b/common/common.h
-index a9faac1e7..f85985ebf 100644
+index 9f6ff71ac..1ca5c044e 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -627,6 +627,8 @@ struct common_params {
@@ -86,10 +86,10 @@ index a9faac1e7..f85985ebf 100644
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 478a4bcd9..72982e470 100644
+index c91ab11c3..698747468 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -3245,8 +3245,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3254,8 +3254,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
          }
      }
  
@@ -116,10 +116,10 @@ index 4c6e2a549..2d0bd336a 100644
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c3e4a069f..c39ed6a7a 100644
+index 69b57b695..1b2000d8f 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -579,12 +579,14 @@ llama_context::llama_context(
+@@ -589,12 +589,14 @@ llama_context::llama_context(
      // init the memory module
      if (!hparams.vocab_only) {
          params_mem = {
@@ -140,7 +140,7 @@ index c3e4a069f..c39ed6a7a 100644
          };
  
          memory.reset(model.create_memory(params_mem, cparams));
-@@ -669,7 +671,8 @@ llama_context::llama_context(
+@@ -679,7 +681,8 @@ llama_context::llama_context(
          sched_reserve();
  
          if (!cparams.flash_attn) {
@@ -150,7 +150,7 @@ index c3e4a069f..c39ed6a7a 100644
                  throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
              }
          }
-@@ -5122,6 +5125,8 @@ llama_context_params llama_context_default_params() {
+@@ -5158,6 +5161,8 @@ llama_context_params llama_context_default_params() {
          /*.cb_eval_user_data           =*/ nullptr,
          /*.type_k                      =*/ GGML_TYPE_F16,
          /*.type_v                      =*/ GGML_TYPE_F16,
@@ -159,7 +159,7 @@ index c3e4a069f..c39ed6a7a 100644
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
          /*.kv_offload_dir              =*/ nullptr,
-@@ -5183,7 +5188,16 @@ llama_context * llama_init_from_model(
+@@ -5219,7 +5224,16 @@ llama_context * llama_init_from_model(
          return nullptr;
      }
  
@@ -177,7 +177,7 @@ index c3e4a069f..c39ed6a7a 100644
      // Direct cache consumers do not use the shared attention scaling helpers.
      if (fp8_cache && (model->hparams.is_mla() ||
              model->arch == LLM_ARCH_DEEPSEEK32 ||
-@@ -5222,7 +5236,8 @@ llama_context * llama_init_from_model(
+@@ -5259,7 +5273,8 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -187,7 +187,7 @@ index c3e4a069f..c39ed6a7a 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-@@ -5233,7 +5248,7 @@ llama_context * llama_init_from_model(
+@@ -5270,7 +5285,7 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -196,7 +196,7 @@ index c3e4a069f..c39ed6a7a 100644
          const uint32_t blck_size = ggml_blck_size(params.type_k);
          for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
              if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
-@@ -5244,7 +5259,7 @@ llama_context * llama_init_from_model(
+@@ -5281,7 +5296,7 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -374,10 +374,10 @@ index 5c886e96a..cf2c16d63 100644
      // use full-size SWA cache
      bool swa_full;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index ceeb7f200..843b90a2c 100644
+index 126434876..cf4c24352 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3096,6 +3096,52 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3108,6 +3108,52 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -430,7 +430,7 @@ index ceeb7f200..843b90a2c 100644
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      if (llm_arch_is_recurrent(arch)) {
          return new llama_memory_recurrent(
-@@ -3124,6 +3170,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3136,6 +3182,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
              /* no_alloc          */ params.no_alloc,
              /* attn_type_k       */ params.type_k,
              /* attn_type_v       */ params.type_v,
@@ -439,7 +439,7 @@ index ceeb7f200..843b90a2c 100644
              /* attn_v_trans      */ !cparams.flash_attn,
              /* attn_swa_full     */ params.swa_full,
              /* attn_kv_size      */ cparams.n_ctx_seq,
-@@ -3218,6 +3266,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+@@ -3230,6 +3278,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                  params.no_alloc,
                  params.type_k,
                  params.type_v,
@@ -449,10 +449,10 @@ index ceeb7f200..843b90a2c 100644
                  cparams.offload_kqv,
                  params.swa_full,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 68d295db5..cf1effa57 100644
+index ec15ae71f..e8d1e54ab 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -1085,6 +1085,8 @@ struct llama_model {
+@@ -1088,6 +1088,8 @@ struct llama_model {
  
      ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
  
@@ -475,7 +475,7 @@ index 599a02a34..cb4570bef 100644
                  cparams.offload_kqv,
                  params.swa_full,
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index a264f1247..c7b308a5d 100644
+index 634b2e9e0..a61cd79bb 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -160,6 +160,8 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
@@ -487,3 +487,6 @@ index a264f1247..c7b308a5d 100644
                  !cparams.flash_attn,
                  cparams.offload_kqv,
                  params.swa_full,
+-- 
+2.56.1
+

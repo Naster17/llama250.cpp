@@ -1,7 +1,7 @@
-From 613b46f2f6b857230f5a118179caa3c4e7b338fa Mon Sep 17 00:00:00 2001
+From 3cc59f52c8db371f88f0af5c96257b8d413891e0 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:45:37 +0100
-Subject: [PATCH 08/23] kv-cache: support the SWA cache types with DeepSeek
+Subject: [PATCH 08/20] kv-cache: support the SWA cache types with DeepSeek
  V4.1
 
 The V4.1 graph casts the compressed KV to the type of the raw window, so
@@ -113,7 +113,7 @@ index ca296d698..be15ecb33 100644
          const size_t n_base = n_ctx_mem(ctx_base.get());
          const size_t n_swa  = n_ctx_mem(ctx_swa.get());
 diff --git a/tests/test-kv-cache.cpp b/tests/test-kv-cache.cpp
-index f55260cab..12ba14306 100644
+index 0420c019b..f64ee0c44 100644
 --- a/tests/test-kv-cache.cpp
 +++ b/tests/test-kv-cache.cpp
 @@ -71,21 +71,25 @@ int main() {
@@ -157,3 +157,6 @@ index f55260cab..12ba14306 100644
                      }
                  }
              }
+-- 
+2.56.1
+

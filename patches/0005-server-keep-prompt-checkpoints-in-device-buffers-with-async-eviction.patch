@@ -1,7 +1,7 @@
-From 640d2a06945293f232ea1e3ff55652dd3a5de3d5 Mon Sep 17 00:00:00 2001
+From 202a27a08299c498e30f59349aae1aff2761cb5d Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH 05/23] server : keep prompt checkpoints in device buffers with
+Subject: [PATCH 05/20] server : keep prompt checkpoints in device buffers with
  async eviction
 
 Add --cache-ckpt-device (--cache-ckpt-vulkan) and -cvram / --cache-ckpt-vram
@@ -23,10 +23,10 @@ Assisted-by: pi
  4 files changed, 263 insertions(+), 4 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index ed4c98a81..c2d7d3c86 100644
+index d2be50b65..5feb6b15c 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1722,6 +1722,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1764,6 +1764,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_ram_explicit = true;
          }
      ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -57,7 +57,7 @@ index ed4c98a81..c2d7d3c86 100644
          {"-cdisk", "--cache-disk"}, "PATH",
          "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
 diff --git a/common/common.h b/common/common.h
-index 115374018..a9faac1e7 100644
+index 27cbdcb13..9f6ff71ac 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -689,6 +689,8 @@ struct common_params {
@@ -70,7 +70,7 @@ index 115374018..a9faac1e7 100644
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index dffebc953..fe44455c4 100644
+index 0be126f6c..0300e7465 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,9 +26,12 @@
@@ -86,7 +86,7 @@ index dffebc953..fe44455c4 100644
  #include <exception>
  #include <memory>
  #include <filesystem>
-@@ -1218,6 +1221,14 @@ private:
+@@ -1224,6 +1227,14 @@ private:
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
  
@@ -101,7 +101,7 @@ index dffebc953..fe44455c4 100644
      server_metrics metrics;
  
      // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
-@@ -1254,6 +1265,7 @@ private:
+@@ -1260,6 +1271,7 @@ private:
      }
  
      void destroy() {
@@ -109,7 +109,7 @@ index dffebc953..fe44455c4 100644
          flush_prompt_cache();
  
          spec.reset();
-@@ -1809,6 +1821,14 @@ private:
+@@ -1815,6 +1827,14 @@ private:
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -124,7 +124,7 @@ index dffebc953..fe44455c4 100644
          } else {
              SRV_TRC("%s", "context checkpoints disabled\n");
          }
-@@ -1821,6 +1841,8 @@ private:
+@@ -1827,6 +1847,8 @@ private:
          // propagate new defaults back to caller
          params = params_base;
  
@@ -133,7 +133,7 @@ index dffebc953..fe44455c4 100644
          if (!is_resume) {
              return init();
          }
-@@ -2979,6 +3001,182 @@ private:
+@@ -3022,6 +3044,182 @@ private:
          return true;
      }
  
@@ -316,7 +316,7 @@ index dffebc953..fe44455c4 100644
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -3044,8 +3242,42 @@ private:
+@@ -3087,8 +3285,42 @@ private:
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -361,7 +361,7 @@ index dffebc953..fe44455c4 100644
          // stash the draft's speculative state with the checkpoint
          common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
  
-@@ -5624,6 +5856,7 @@ void server_context::start_loop() {
+@@ -5665,6 +5897,7 @@ void server_context::start_loop() {
  }
  
  void server_context::terminate() {
@@ -385,3 +385,6 @@ index 3b905ac67..1ea956989 100644
  
      // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
      // TODO: slot files do not store it
+-- 
+2.56.1
+

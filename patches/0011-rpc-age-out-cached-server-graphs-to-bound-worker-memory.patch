@@ -1,7 +1,7 @@
-From 6b79a734f073556a6509d068380a313a006e7dec Mon Sep 17 00:00:00 2001
+From e9340bbbcadec3ca73dd44a4786bb9e1698d963b Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sat, 19 Dec 2026 21:38:04 +0100
-Subject: [PATCH 11/23] rpc : age out cached server graphs to bound worker
+Subject: [PATCH 11/20] rpc : age out cached server graphs to bound worker
  memory
 
 The RPC server graph cache only evicted at GRAPH_CACHE_MAX, so graphs not reused for a long time accumulated and grew worker RSS (~40 MiB/min on Qwen4 at 131k). Track per-device graph-command sequence and last-used time on both client and server; evict entries older than GRAPH_CACHE_MAX_AGE (1024 commands), retire evicted graphs until the next backend sync, and fall back to oldest-first eviction at the size cap. Bump the RPC minor version and require an exact minor match so both sides share the eviction policy. Fixes the server side of issue #34917.
@@ -278,3 +278,6 @@ index 49d9e0695..c14f9462a 100644
          ggml_backend_buffer_free(buffer_graph);
          ggml_free(ctx_graph);
      }
+-- 
+2.56.1
+

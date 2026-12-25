@@ -1,7 +1,7 @@
-From 90dc7e8ec4b961f6ca7c1e9616780013590e4645 Mon Sep 17 00:00:00 2001
+From 48f6896d8edc5d59d3efe1844a22d5e0be316df5 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 06:24:07 +0100
-Subject: [PATCH 20/23] speculative : expose DFlash adaptive EMA and allowance
+Subject: [PATCH 17/20] speculative : expose DFlash adaptive EMA and allowance
  parameters
 
 ---
@@ -9,10 +9,10 @@ Subject: [PATCH 20/23] speculative : expose DFlash adaptive EMA and allowance
  1 file changed, 21 insertions(+), 4 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index ea97c2a26..bdacca054 100644
+index 80ebf75ac..43d0925f3 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1017,6 +1017,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+@@ -1021,6 +1021,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
  
      // per-sequence draft length adapted from the recent acceptance (LLAMA_DFLASH_ADAPTIVE=0 disables)
      bool adaptive = true;
@@ -21,7 +21,7 @@ index ea97c2a26..bdacca054 100644
      std::vector<float>   acc_ema;       // EMA of accepted draft tokens per sequence
      std::vector<int32_t> n_draft_last;  // draft length submitted by the previous draft()
      std::vector<int32_t> n_draft_next;  // draft length for the next draft()
-@@ -1113,8 +1115,23 @@ protected:
+@@ -1117,8 +1119,23 @@ protected:
              acc_ema.assign(n_seq, (float) this->n_max);
              n_draft_last.assign(n_seq, 0);
              n_draft_next.assign(n_seq, this->n_max);
@@ -47,7 +47,7 @@ index ea97c2a26..bdacca054 100644
          }
  
          batch        = common_batch(ctx_dft);
-@@ -1450,12 +1467,12 @@ public:
+@@ -1454,12 +1471,12 @@ public:
          // n_accepted counts the accepted draft tokens; it cannot exceed what this round submitted
          const int32_t submitted = n_draft_last[seq_id];
          const int32_t accepted  = std::min<int32_t>(n_accepted, submitted);
@@ -62,3 +62,6 @@ index ea97c2a26..bdacca054 100644
          n_draft_next[seq_id] = n_hi > 0 ? std::min(n_hi, std::max(n_lo, next)) : 0;
      }
  };
+-- 
+2.56.1
+

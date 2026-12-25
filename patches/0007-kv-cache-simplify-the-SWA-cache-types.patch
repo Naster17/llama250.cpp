@@ -1,7 +1,7 @@
-From 11f3de8a6823310e9d5161777eafdf324f5bb83a Mon Sep 17 00:00:00 2001
+From 007db3c0f34f1707a9c5b136bceb1c16ee44ad93 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:23:31 +0100
-Subject: [PATCH 07/23] kv-cache: simplify the SWA cache types
+Subject: [PATCH 07/20] kv-cache: simplify the SWA cache types
 
 Resolve the default SWA types once in llama_init_from_model() and check
 the block size of each layer against the type of its own cache. This
@@ -30,6 +30,7 @@ Add a test over all the architectures and update the docs.
  src/llama-model.h                 |  2 -
  src/models/deepseek4.cpp          |  5 +++
  src/models/dots3note.cpp          |  2 +
+ src/models/glm-dsa.cpp            |  3 +-
  src/models/hy-v4-flash.cpp        |  2 +
  tests/llama-context/cases-kv.cpp  | 54 ++++++++++++++++++++++++++
  tests/llama-context/test-util.cpp |  6 +++
@@ -37,13 +38,13 @@ Add a test over all the architectures and update the docs.
  tools/cli/README.md               |  2 +
  tools/completion/README.md        |  2 +
  tools/server/README.md            |  2 +
- 21 files changed, 137 insertions(+), 129 deletions(-)
+ 22 files changed, 139 insertions(+), 130 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 09f0ae520..76c171a13 100644
+index ca3d5272c..9ff0a7ae6 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2536,25 +2536,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2578,25 +2578,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      add_opt(common_arg(
          {"--cache-type-k-swa"}, "TYPE",
          string_format(
@@ -78,10 +79,10 @@ index 09f0ae520..76c171a13 100644
      ).set_env("LLAMA_ARG_CACHE_TYPE_V_SWA"));
      add_opt(common_arg(
 diff --git a/common/common.cpp b/common/common.cpp
-index 216b60f91..cdbda7f6d 100644
+index 5b10f9423..569009577 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2254,8 +2254,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2310,8 +2310,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
  
@@ -93,7 +94,7 @@ index 216b60f91..cdbda7f6d 100644
      cparams.type_v_swa = params.cache_type_v_swa;
  
 diff --git a/common/common.h b/common/common.h
-index f85985ebf..5571811c8 100644
+index 1ca5c044e..5a3d4a128 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -627,8 +627,9 @@ struct common_params {
@@ -138,10 +139,10 @@ index 2d0bd336a..5edd5dc15 100644
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c39ed6a7a..307c48ff8 100644
+index 1b2000d8f..d2c06babd 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -671,8 +671,7 @@ llama_context::llama_context(
+@@ -681,8 +681,7 @@ llama_context::llama_context(
          sched_reserve();
  
          if (!cparams.flash_attn) {
@@ -151,7 +152,7 @@ index c39ed6a7a..307c48ff8 100644
                  throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
              }
          }
-@@ -5183,21 +5182,32 @@ llama_context * llama_init_from_model(
+@@ -5219,21 +5218,32 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -194,7 +195,7 @@ index c39ed6a7a..307c48ff8 100644
      // Direct cache consumers do not use the shared attention scaling helpers.
      if (fp8_cache && (model->hparams.is_mla() ||
              model->arch == LLM_ARCH_DEEPSEEK32 ||
-@@ -5236,8 +5246,7 @@ llama_context * llama_init_from_model(
+@@ -5273,8 +5283,7 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -204,7 +205,7 @@ index c39ed6a7a..307c48ff8 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-@@ -5248,23 +5257,21 @@ llama_context * llama_init_from_model(
+@@ -5285,23 +5294,21 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -337,10 +338,10 @@ index 21ab352e8..6ba77536a 100644
  
      // note: the SWA cache is always padded to 256 for performance
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 843b90a2c..c7b72abb5 100644
+index cf4c24352..4f680d45a 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3096,52 +3096,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3108,52 +3108,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -394,10 +395,10 @@ index 843b90a2c..c7b72abb5 100644
      if (llm_arch_is_recurrent(arch)) {
          return new llama_memory_recurrent(
 diff --git a/src/llama-model.h b/src/llama-model.h
-index cf1effa57..68d295db5 100644
+index e8d1e54ab..ec15ae71f 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -1085,8 +1085,6 @@ struct llama_model {
+@@ -1088,8 +1088,6 @@ struct llama_model {
  
      ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
  
@@ -435,6 +436,20 @@ index b7de81639..20e872362 100644
              !cparams.flash_attn,
              cparams.offload_kqv,
              params.swa_full,
+diff --git a/src/models/glm-dsa.cpp b/src/models/glm-dsa.cpp
+index e9d469163..756e616ed 100644
+--- a/src/models/glm-dsa.cpp
++++ b/src/models/glm-dsa.cpp
+@@ -256,7 +256,8 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params &
+ 
+     if (arch == LLM_ARCH_GLM_LOOP) {
+         return new llama_kv_cache_dsa_iswa(
+-                *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
++                *this, params.no_alloc, params.type_k, params.type_v,
++                params.type_k_swa, params.type_v_swa, !cparams.flash_attn,
+                 cparams.offload_kqv, params.swa_full, cparams.kv_unified,
+                 cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
+                 filter_mla, filter_lid, nullptr,
 diff --git a/src/models/hy-v4-flash.cpp b/src/models/hy-v4-flash.cpp
 index 686b7468a..acafaffc6 100644
 --- a/src/models/hy-v4-flash.cpp
@@ -578,7 +593,7 @@ index 3fc8b9777..7c23846aa 100644
  | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
 diff --git a/tools/server/README.md b/tools/server/README.md
-index adc488a7a..8c688ad44 100644
+index 95b3dc42e..1ff70007d 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -70,6 +70,8 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -590,3 +605,6 @@ index adc488a7a..8c688ad44 100644
  | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
  | `-lzm, --lazy-mode MODE` | on-demand reading of certain tensors, for example per-layer embeddings (default: auto)<br/>- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)<br/>- auto: on, but only for tensors larger than 4 GiB<br/>- off: always keep them resident<br/>(env: LLAMA_ARG_LAZY_MODE) |
+-- 
+2.56.1
+
