@@ -18,6 +18,9 @@ private:
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool draining = false; // graceful shutdown requested, finish in-flight requests until deadline
+    bool drain_wake = false;
+    int64_t drain_deadline_ms = 0;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -45,6 +48,8 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<bool(void)>                 callback_drain_ready;
+    std::function<void(void)>                 callback_idle_tick;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -82,6 +87,12 @@ public:
 
     // end the start_loop routine
     void terminate();
+
+    // finish in-flight requests, reject new ones, and end the loop when idle or after timeout_ms
+    void request_drain(int64_t timeout_ms);
+
+    // true once shutdown drain is in progress
+    bool is_draining();
 
     /**
      * Main loop consists of these steps:
@@ -131,6 +142,16 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // return true when in-flight requests are finished and the drain can complete
+    void on_drain_check(std::function<bool(void)> callback) {
+        callback_drain_ready = std::move(callback);
+    }
+
+    // called from the main loop about once per second when no task is queued
+    void on_idle_tick(std::function<void(void)> callback) {
+        callback_idle_tick = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

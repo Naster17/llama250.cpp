@@ -823,8 +823,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
     shutdown_handler = [&](int) {
         sse_stopping.store(true);
         mcp_mgr.shutdown();
-        // this will unblock start_loop()
-        ctx_server.terminate();
+        if (params.shutdown_drain_sec > 0 && ctx_http.is_ready.load()) {
+            // let in-flight requests finish and save their state, start_loop() returns when idle or timed out
+            SRV_INF("shutdown requested, draining in-flight requests for up to %d s\n", params.shutdown_drain_sec);
+            ctx_server.drain((int64_t) params.shutdown_drain_sec * 1000);
+        } else {
+            // this will unblock start_loop()
+            ctx_server.terminate();
+        }
     };
 
     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests

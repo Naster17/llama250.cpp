@@ -1,0 +1,59 @@
+From 682c9fb814f17038d1e76c003ee4081dfc192652 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Fri, 25 Dec 2026 22:44:56 +0100
+Subject: [PATCH 24/24] server : autosave prompts, drain shutdown gracefully and
+ smooth disk cache I/O
+
+- add --cache-disk-autosave: write idle slot states to the disk prompt
+  cache as soon as all slots are idle instead of waiting for shutdown;
+  save oversized states to disk before loading the next prompt, and stop
+  counting device/disk checkpoint payloads against the RAM cache limit.
+- add --shutdown-drain N: on SIGINT/SIGTERM keep answering in-flight
+  requests for up to N seconds, reject new tasks, autosave finished slots
+  and save live state before exit; a second signal still exits at once.
+- add --cache-io-rate N: pace background checkpoint eviction writes
+  between checkpoints without holding checkpoint locks; log cache file
+  writes/reads/removals at INFO with path, size, time and MiB/s; call
+  fadvise(DONTNEED) after streaming state files.
+- add --load-readahead N: prefetch the next N MiB of the mapped GGUF
+  file while loading with madvise(WILLNEED) sliding window.
+- fix flush_prompt_cache() to save active/cancelled slots too, and add
+  drain/queue unit coverage in test-server-component.
+
+Assisted-by: deepseek-v4.1-flash-free
+---
+ src/llama-mmap.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 33eacffda..1226ae018 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -442,6 +442,7 @@ struct llama_file::impl {
+ #endif
+ 
+     void init_fp(const char * mode) {
++        writable = std::strchr(mode, 'w') != nullptr || std::strchr(mode, '+') != nullptr;
+         fp = ggml_fopen(fname.c_str(), mode);
+         if (fp == NULL) {
+             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
+@@ -641,6 +642,7 @@ struct llama_file::impl {
+     FILE * fp{};
+     size_t size{};
+     bool owns_fp = true;
++    bool writable = false;
+ };
+ 
+ llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
+@@ -684,7 +686,7 @@ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+ 
+ void llama_file::fadvise_dontneed() const {
+ #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+-    if (pimpl->fd == -1 && pimpl->fp) {
++    if (pimpl->fd == -1 && pimpl->fp && pimpl->writable) {
+         std::fflush(pimpl->fp);
+     }
+     const int fd = file_id();
+-- 
+2.56.1
+

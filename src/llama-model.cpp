@@ -1499,6 +1499,9 @@ struct llama_model::impl {
 
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
+    bool   lazy_evict = false;
+    mutable bool lazy_evict_logged = false;
+    std::unordered_set<const ggml_tensor *> lazy_tensors;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2097,6 +2100,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_dev_memory(cpu_dev, &free, &total);
         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
+    ml.load_readahead_bytes = (size_t) params.load_readahead_mib * 1024 * 1024;
+    if (ml.load_readahead_bytes > 0) {
+        if (!ml.use_mmap) {
+            LLAMA_LOG_WARN("%s: --load-readahead requires mmap, ignoring\n", __func__);
+            ml.load_readahead_bytes = 0;
+        } else {
+            LLAMA_LOG_INFO("%s: load readahead enabled, window = %u MiB\n", __func__, params.load_readahead_mib);
+        }
+    }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2266,6 +2278,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
+        }
+    }
+
+    pimpl->lazy_evict = params.lazy_evict;
+    for (const auto & kv : tensors_by_name) {
+        if (ml.lazy.has(kv.second)) {
+            pimpl->lazy_tensors.insert(kv.second);
         }
     }
 
@@ -2758,6 +2777,70 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
 
 size_t llama_model::lazy_size() const {
     return pimpl->lazy_size;
+}
+
+bool llama_model::evict_rows(const ggml_tensor * t, const int32_t * rows, size_t n_rows) const {
+    if (!pimpl->lazy_evict || !t || !rows || n_rows == 0 || pimpl->lazy_tensors.count(t) == 0) {
+        return false;
+    }
+    if (!ggml_is_matrix(t) || !t->data) {
+        return false;
+    }
+
+    const uintptr_t data_addr = (uintptr_t) t->data;
+    size_t map_idx = pimpl->mappings.size();
+    for (size_t i = 0; i < pimpl->mappings.size(); ++i) {
+        const uintptr_t base = (uintptr_t) pimpl->mappings[i]->addr();
+        if (data_addr >= base && data_addr < base + pimpl->mappings[i]->size()) {
+            map_idx = i;
+            break;
+        }
+    }
+    if (map_idx == pimpl->mappings.size()) {
+        return false;
+    }
+
+    const uintptr_t map_base = (uintptr_t) pimpl->mappings[map_idx]->addr();
+    const size_t data_off = (size_t) (data_addr - map_base);
+    const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+    if (row_bytes == 0 || t->nb[1] == 0) {
+        return false;
+    }
+
+    std::vector<std::pair<size_t, size_t>> ranges;
+    ranges.reserve(n_rows);
+    for (size_t i = 0; i < n_rows; ++i) {
+        const int32_t row = rows[i];
+        if (row < 0 || row >= t->ne[1]) {
+            continue;
+        }
+        const size_t beg = data_off + (size_t) row * t->nb[1];
+        ranges.emplace_back(beg, beg + row_bytes);
+    }
+    if (ranges.empty()) {
+        return false;
+    }
+
+    std::sort(ranges.begin(), ranges.end());
+    bool ok = false;
+    size_t beg = ranges[0].first;
+    size_t end = ranges[0].second;
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first <= end) {
+            end = std::max(end, ranges[i].second);
+        } else {
+            ok |= pimpl->mappings[map_idx]->evict(beg, end);
+            beg = ranges[i].first;
+            end = ranges[i].second;
+        }
+    }
+    ok |= pimpl->mappings[map_idx]->evict(beg, end);
+    if (ok && !pimpl->lazy_evict_logged) {
+        pimpl->lazy_evict_logged = true;
+        LLAMA_LOG_INFO("%s: lazy eviction enabled for %s\n", __func__, ggml_get_name(t));
+    }
+    LLAMA_LOG_DEBUG("%s: evicted %zu rows of %s\n", __func__, n_rows, ggml_get_name(t));
+    return ok;
 }
 
 uint64_t llama_model::n_elements() const {
@@ -3357,6 +3440,9 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.lazy_tensor                 =*/ nullptr,
+        /*.lazy_evict                  =*/ false,
+        /*.load_readahead_mib          =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,

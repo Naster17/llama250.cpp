@@ -1788,6 +1788,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CKPT_VRAM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-ckpt-disk"}, "PATH",
+        "directory for context checkpoints evicted from device (Vulkan/RPC) buffers: write them directly to disk instead of host memory (default: disabled, requires --cache-ckpt-device and an existing directory)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_ckpt_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk"}, "PATH",
         "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {
@@ -1817,6 +1827,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_disk_min_tokens = value;
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-autosave"},
+        {"--no-cache-disk-autosave"},
+        string_format("save idle slot states to the disk prompt cache automatically instead of waiting for shutdown (default: %s, requires --cache-disk)", params.cache_disk_autosave ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_disk_autosave = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_AUTOSAVE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-io-rate"}, "N",
+        string_format("limit background context checkpoint eviction writes to N MiB/s, to keep prompt processing smooth (default: %d, 0 - unlimited)", params.cache_io_rate_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-io-rate must be non-negative");
+            }
+            params.cache_io_rate_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_IO_RATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--shutdown-drain"}, "N",
+        string_format("on SIGINT/SIGTERM wait up to N seconds for in-flight requests to finish and save the context before exiting (default: %d, 0 - exit immediately)", params.shutdown_drain_sec),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("shutdown-drain must be non-negative");
+            }
+            params.shutdown_drain_sec = value;
+        }
+    ).set_env("LLAMA_ARG_SHUTDOWN_DRAIN").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -2851,6 +2889,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+    add_opt(common_arg(
+        {"--lazy-tensor"}, "PATTERN",
+        "regex pattern of tensors to read on demand from the mapped file instead of keeping them resident\n"
+        "forces the matched tensors to CPU mapped buffers; requires mmap and a lazy mode other than off",
+        [](common_params & params, const std::string & value) {
+            params.lazy_tensor = value;
+        }
+    ).set_env("LLAMA_ARG_LAZY_TENSOR"));
+    add_opt(common_arg(
+        {"--load-readahead"}, "N",
+        string_format("prefetch the next N MiB of the mapped model file while loading, using asynchronous readahead (default: %d, 0 - disabled, requires mmap)", params.load_readahead_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("load-readahead must be non-negative");
+            }
+            params.load_readahead_mib = value;
+        }
+    ).set_env("LLAMA_ARG_LOAD_READAHEAD"));
+    add_opt(common_arg(
+        {"--lazy-evict"},
+        "drop the page cache of lazy token embedding rows after each ubatch",
+        [](common_params & params) {
+            params.lazy_evict = true;
+        }
+    ).set_env("LLAMA_ARG_LAZY_EVICT"));
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"

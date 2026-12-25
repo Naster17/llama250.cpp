@@ -231,15 +231,18 @@ Hard rules:
   available RAM (`.104` 1.3G, `.105` 0.2G) and `.105` worker had been started without
   `GGML_VK_MAX_NODES_PER_SUBMIT=500`. The server process died on a repro request; its in-memory
   150k prompt context/checkpoints were lost (no disk prompt cache was configured).
-- Last known safe launch config (2026-12-21, not running as of 2026-12-25): `.105` clean worker
-  with `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`; `.104:8080` server
-  with `-ts 535,465 -c 262144 -cvram 256 -cram 8192 --cache-disk
-  /home/nik/.cache/llama-server-prompt --cache-disk-max-size 32768`. Startup headroom was
-  ~1.7G on `.104` and ~2.2G on `.105`. `--cache-disk` also disables device checkpoints
-  (`ckpt_on_device` requires empty disk cache path), moving checkpoints to host memory and
-  removing RPC device-checkpoint allocations.
-- `patches/` contains 0001-0020 re-exported against `5090ef288` (README base updated); replay
-  `git am -3 patches/00*.patch` on `5090ef288` rc=0, 20 commits, code tree identical to `master`.
+- Old 2026-12-21 launch config (superseded 2026-12-25, see patch 0022/0023 session logs):
+  `.104:8080` used `-ts 535,465 -c 262144 -cvram 256 -cram 8192 --cache-disk
+  /home/nik/.cache/llama-server-prompt --cache-disk-max-size 32768`. `--cache-disk` then
+  disabled device checkpoints (`ckpt_on_device` required empty disk cache path), moving huge
+  host checkpoints/prompt states into RAM; this caused later `bad_alloc` and UMA Vulkan OOM.
+  Current safe config: `-ts 550,450 -c 330000 -ctxcp 2 -cms 8192 -cram 0`, remove
+  `--cache-disk*`, keep `--cache-prompt`, `--lazy-tensor '^token_embd\.weight$'`.
+  With patch 0023, opt-in persistence is possible with `--cache-ram 256 --cache-disk DIR
+  --cache-disk-max-size 8192 --cache-ckpt-device -cvram 256 --cache-ckpt-disk DIR` (graceful
+  shutdown saves oversized live states by streaming, no multi-GiB host vector).
+- `patches/` contains 0001-0023 re-exported against `5090ef288` (README base updated); replay
+  `git am -3 patches/00*.patch` on `5090ef288` rc=0, 23 commits, code tree identical to `master`.
 - Patch replay on `5090ef288`: `git am -3 patches/00*.patch` -> `AM_RC=0`, 20 commits, code tree
   identical to `master` (excluding docs/patches/bench files).
 
@@ -283,7 +286,7 @@ Hard rules:
 
 ## 3. Repository layout and exported patches
 
-Current fork is fresh upstream `ddf699022` + applied patches + exported `patches/0001..0021`.
+Current fork is fresh upstream `ddf699022` + applied patches + exported `patches/0001..0023`.
 `patches/README.md` is the source of truth. Apply patches to a clean checkout with:
 
 ```sh
@@ -873,7 +876,7 @@ DFlash is on by default. Do not change official sampling unless explicitly compa
   `test_reason.py`, `test_apply_reason.py`, etc.
 - Recent bundle/patch dirs: `/tmp/opencode/p0p1/`, `/tmp/opencode/llama250-p0-p1.bundle`,
   `/tmp/opencode/llama250-p0p1-docs.bundle`, `/tmp/opencode/llama-verify-p0p1/`.
-- Current patch list: `patches/0001..0021`, README table; patch names canonical.
+- Current patch list: `patches/0001..0023`, README table; patch names canonical.
 - Web research artifacts (issues/PRs saved): `/tmp/opencode/gh/` (`body-*.md`, `prbody-*.md`,
   `repos-readmes.md`, `4claps-*.md`, etc.); key links can be re-fetched with `gh`.
 
@@ -1326,6 +1329,180 @@ Key upstream issues/PRs to revisit:
 - Both hosts remain idle; no `llama-server` or `ggml-rpc-server` processes running. No model
   inference smoke or perf benchmark was run in this sync. All `/tmp` bundles from this sync
   are under `/tmp/opencode/llama250-5090*.bundle`.
+
+### 2026-12-25 — Lazy `token_embd` SSD reads and per-ubatch row eviction (patch 0021)
+
+- User asked to test before/after a mode where `token_embd.weight` stays on SSD instead of
+  resident in RAM/VRAM on the 16 GiB UMA BC-250. Existing `llama_lazy_mode`/`lazy_read` only
+  marks PLE tensors via `TENSOR_READ_LAZY`, and AUTO only applies to tensors >4 GiB; normal
+  `token_embd` was still populated at load and by `populate_host_mapped_ranges`.
+- Implemented opt-in `--lazy-tensor PATTERN` (regex; bypasses AUTO threshold, forces matched
+  tensors to CPU mapped lazy read) and `--lazy-evict` (evict lazy token embedding rows after
+  each ubatch via `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`). Added `llama_mmap::evict`,
+  `llama_model::evict_rows`, `llama-bench` fields/help, and `test-llama-mmap` eviction checks;
+  both flags default off and require `-lm mmap` and lazy mode not `off` (AUTO works for matched
+  tensors). Exported patch `patches/0021-llama-add-lazy-tensor-pattern-and-per-ubatch-row-eviction.patch`;
+  changes are not committed or pushed yet.
+- Baseline A/B on `.104` Vulkan0 + `.105` RPC0 (`-ts 530,470`, Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S,
+  `-ngl 99 -sm layer -fa on -ub 512 -b 4096 -t 8 -ctk q8_0 -ctv q8_0 -lm mmap -lzm on -p 512
+  -n 128 -r 3`), cold model page cache before each run:
+  - baseline: pp512 **189.98 / 190.22 t/s**, tg128 **17.68 / 17.69 t/s** (2 runs);
+  - `--lazy-tensor token_embd.weight` only: pp512 **187.59 t/s**, tg128 **17.47 t/s** (plus one
+    first-run outlier pp 183.23 ±6.71);
+  - `--lazy-tensor token_embd.weight --lazy-evict`: pp512 **187.61 / 187.68 t/s**, tg128
+    **17.51 / 17.42 t/s** (2 runs). Eviction adds no measurable overhead beyond lazy reads.
+- Memory (0.25 s sampler, both hosts): total system `MemAvailable`/`Cached` did not materially
+  change (baseline min ~9.62 GiB / max ~8.08 GiB cached; patched min ~9.64 GiB / max ~9.23 GiB)
+  because other mapped model weight pages refill the page cache. Direct `/proc/<pid>/pagemap`
+  check at server idle showed `token_embd` resident **1871 MiB** in baseline vs **0 MiB** with
+  lazy+evict after load and after a 162-token request; patched server `VmRSS` 223 MiB vs 2.83 GiB
+  baseline right after load. Total `Cached` is not a good proxy for this feature on 16 GiB UMA.
+- Tests/builds: `test-llama-mmap` on `.104`: 7 tests / 493 assertions / 0 failures / 1 skipped on
+  tmpfs, 497 assertions / 0 failures / 0 skipped on btrfs; `.105` same tmpfs result; `cmake --build
+  build -j12` rc=0 on both hosts; verbose 16-token run confirmed `lazy read enabled`,
+  `lazy eviction enabled`, and per-ubatch `evicted ... rows of token_embd.weight`.
+- Tradeoff: lazy token_embd costs ~1.2-1.3% pp/tg on this split because prefill/decode rows fault
+  from disk instead of resident cache. Not default-enabled; keep opt-in unless a workload with
+  tighter RAM and repeated single-token decode proves a benefit. Restart/re-run after stopping
+  the test RPC worker was not needed; no servers left running.
+
+### 2026-12-25 — Muse Q5_K_XL 330k context `-ts` sweep with lazy `token_embd`
+
+- Base command: user's latest history entry (timestamp `1798068443`): Q5_K_XL + Q4_K_M
+  DFlash2 draft, `--device RPC0,Vulkan0 -ts 600,400 -c 300000 -np 2 -kvu`, no LoRA/mmproj,
+  `-ctxcp 16 -cms 8192 -cram 8192`, cache disk 8192. Tested with `-c 330000` and
+  `--lazy-tensor '^token_embd\.weight$'` (no `--lazy-evict`), port 18080, `-ts` in
+  `RPC0,Vulkan0` order (first value = `.105` share). All runs reached health and served a
+  482-token prompt + 32 generated tokens; `n_ctx_slot = 330240`, `n_slots = 2`, `kv_unified=true`.
+- Memory after request (MemAvailable, `.104` Vulkan0 / `.105` RPC0) and steady-state speed
+  (second identical request, after graph/draft warmup):
+  - `600,400`: 2.33 / 1.17 GiB, pp 103.3 / tg 29.4 t/s
+  - `570,430`: 2.25 / 1.53 GiB, pp 102.6 / tg 29.3 t/s
+  - `560,440`: 1.61 / 1.89 GiB, pp 102.8 / tg 29.6 t/s
+  - `550,450`: 1.62 / 1.87 GiB, pp 103.3 / tg 29.1 t/s
+  - `545,455`: 1.35 / 2.31 GiB, pp 103.5 / tg 29.6 t/s
+  - `540,460`: 1.31 / 2.30 GiB, pp 104.1 / tg 29.7 t/s
+  - `530,470`: 1.26 / 2.28 GiB, pp 103.8 / tg 29.4 t/s
+  Layer assignment is discrete: 550/560 are effectively the same placement; 570 and 600
+  shift another layer to `.105`, 540/545 shift one to `.104`. Best 330k fit/margin is
+  `-ts 550,450` or `-ts 560,440` (~1.6 GiB headroom on `.104`, ~1.9 GiB on `.105`);
+  speed difference across splits is within ~1% noise.
+- Recommended final change to user command for 330k: `-c 330000`, `-ts 550,450` (or
+  `560,440`), `--lazy-tensor '^token_embd\.weight$'`; also change `-cram 8192` ->
+  `-cram 1024`/`0` for long sessions because a 330k prompt-cache state (~multi-GiB) would
+  otherwise try to allocate in host RAM with only ~1.6 GiB headroom. Re-tested `550,450` +
+  `-cram 1024`: 1.62 / 1.90 GiB free after request, pp 103.2 / tg 29.6 t/s. `.105` worker
+  left running on 50052; no `.104` test server left. Changes not committed (same uncommitted
+  patch 0021 tree).
+
+### 2026-12-25 — bound prompt cache/checkpoint allocations to fix bad_alloc and Vulkan OOM (patch 0022)
+
+- User reported random `VulkanDevice out of memory` / `bad allocation` after long
+  Muse-Glimmer Q5_K_XL sessions and compactions with `-ctxcp 16 -cms 8192 -cram 8192
+  --cache-disk /home/nik/.cache/llama-server-prompt --cache-disk-max-size 8192`.
+- Root cause from measured state sizes and existing 1.5 GiB cache file on `.104` (Dec 23):
+  Muse SWA/hybrid states grow ~7 KiB/token for 13 global q8_0 layers plus ~84 MiB fixed
+  SWA/draft; measured checkpoint 19 MiB at 482 tokens, 67.1 MiB at 1686, 81.5 MiB at 2198,
+  prompt cache state 96.5 MiB at 2217 (draft 40 MiB). At 330k one checkpoint/state is
+  ~2.4 GiB, while `.104` has ~1.6-1.8 GiB MemAvailable after load/compute reserve.
+  `--cache-disk` forces checkpoints to host; `-ctxcp 16` can accumulate many GiB; `-cram 8192`
+  allows prompt cache `resize`/disk load to attempt multiple GiB; OOM on UMA also makes
+  Vulkan allocations/events fail. This matches the 2026-12-21 150k-token incident.
+- Patch 0022: refuse `server_prompt_cache::alloc` states over half of
+  `llama_get_memory_available()`; refuse disk cache files over limit or headers whose state
+  exceeds limit or half available memory before resizing; host checkpoints keep a
+  `max(256 MiB, avail/4)` reserve, cap a new checkpoint at 96 MiB, evict the slot's oldest
+  checkpoint or skip it, and catch `std::bad_alloc` around checkpoint writes.
+- Recommended config for Muse Q5_K_XL 330k (supersedes `-ctxcp 16 -cram 8192 --cache-disk`):
+  `-ts 550,450 -c 330000 -ctxcp 2 -cms 8192 -cram 0`, remove `--cache-disk` and
+  `--cache-disk-max-size`, keep `--cache-prompt --lazy-tensor '^token_embd\.weight$' -lm mmap`.
+  `-cram 0` disables prompt cache (and idle-slot cache) while short-prompt slot checkpoints
+  keep reuse; 330k states are never cached. Stale user cache file not deleted and not read.
+- Verified on `.104`/`.105` after build rc=0: safe config starts in ~75 s; `-lv 4` logs
+  `prompt cache is disabled`, creates 19.0 MiB short-prompt checkpoints; identical second
+  request evaluates 5 prompt tokens (first 482), appended prompt 10 tokens; MemAvailable
+  after requests ~1.60 GiB `.104`. Crafted 1.2 GiB sparse cache file with valid header/tokens
+  and hash: patch logs `state size 1265.944 MiB exceeds available memory budget 874.307 MiB`
+  and serves the request without allocation. `.105` RPC worker left running; test servers
+  stopped; sources uncommitted, patch 0022 and README exported.
+
+### 2026-12-25 — spill device checkpoints to disk and stream prompt states without host copies (patch 0023)
+
+- Follow-up to user review: `--cache-ckpt-device -cvram 256` no longer conflicts with
+  `--cache-disk`/`--slot-save-path`; older device checkpoints can now be evicted directly to
+  disk instead of host RAM/swap, and full prompt states can be persisted/restored with
+  streaming file I/O instead of a 2 GiB `common_state_data` host buffer.
+- New option `--cache-ckpt-disk PATH` (`LLAMA_ARG_CACHE_CKPT_DISK`): on `-cvram` overflow the
+  eviction thread writes the device snapshot to a temporary checkpoint file with aligned 1 MiB
+  slices and frees the device buffers; rollback loads it back into the live KV with
+  `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`. Disk-backed checkpoint files are unlinked when the
+  last checkpoint reference is destroyed.
+- New public streaming APIs `llama_state_seq_get_data_file`, `llama_state_seq_set_data_file`
+  and `llama_state_seq_device_to_file` (offset-aware); `llama_io_write_file`/`llama_io_read_file`
+  now copy tensors in aligned 4 MiB slices. Device/disk/host checkpoint payloads serialize
+  through one path, so device checkpoints also work with slot save files and disk prompt cache.
+- `server_prompt_cache_disk::save_from_context` streams a live slot state that does not fit the
+  RAM cache directly to the disk cache on graceful shutdown; `load_into_context` restores it
+  directly into the KV cache during the next request and keeps stored checkpoints as disk-backed
+  side files. Host checkpoint guard changed from 96 MiB per checkpoint to a 512 MiB total budget
+  across slots/prompt cache vs available memory, so f16 SWA checkpoints (~122 MiB) are not all
+  skipped.
+- Tested on `.104` with `-c 8192 -cram 1 --cache-disk /home/nik/tmp/exp23/cache --cache-disk-max-size 1024 --cache-disk-min-tokens 1 --cache-ckpt-device -cvram 64 --cache-ckpt-disk /home/nik/tmp/exp23/ckpt`:
+  background log `moved context checkpoint to disk (n_tokens = 478, 27.553 MiB freed, 224.14 ms)`
+  and checkpoint files appeared in the ckpt directory; identical/rollback requests reused the
+  live prefix (prompt_n 5 / 38). Graceful SIGTERM saved a 634-token state:
+  `saved prompt with 634 tokens to disk, 111.507 MiB`; restart loaded it with
+  `loaded prompt with 634 tokens from disk, 111.507 MiB` and served the same prompt with
+  `cache_n=629, prompt_n=5`. Test server stopped and `/home/nik/tmp/exp23` removed; `.105`
+  worker left on `:50052`.
+- Caveat: direct save of an oversized live state runs on graceful shutdown or explicit slot
+  save; a hard kill does not persist live state. Loading a saved prompt also chooses the best
+  prefix match on the next request; disk cache files are still experimental format.
+- Patch exported: `patches/0023-server-spill-device-checkpoints-to-disk-and-stream-prompt-states.patch`;
+  changes not committed/pushed yet.
+
+
+### 2026-12-25 — autosave prompts, graceful shutdown drain, smooth cache I/O and load readahead (patch 0024)
+
+- Follow-up to user request for smooth long sessions (~100 pp/s, 10-15 tg/s): do not wait for
+  shutdown to persist prompt state, drain active requests gracefully on SIGINT/SIGTERM, keep
+  background checkpoint writes from competing with inference, and speed up cold GGUF load.
+- New flags:
+  - `--cache-disk-autosave` (`LLAMA_ARG_CACHE_DISK_AUTOSAVE`): when all slots are idle, write
+    changed prompt states to `--cache-disk` right away without waiting for exit; tracks the last
+    saved token hash per slot. Also in `update_prompt_cache()` / `cache_idle_slots()`, if a live
+    state does not fit `--cache-ram`, stream it directly to disk before loading the next prompt
+    so large states (2.3 GiB at 330k) are not lost and can still be restored on demand.
+  - RAM prompt cache accounting: `server_prompt_cache_state::size()` and `alloc()` count only
+    host-resident checkpoint payload (`common_prompt_checkpoint::host_size()`); device/disk
+    checkpoint payloads are already bounded by `-cvram` / `--cache-ckpt-disk`, so a 12k-token
+    state (about 204 MiB + device checkpoints) can fit `--cache-ram 256` instead of being rejected.
+  - `--shutdown-drain N` (`LLAMA_ARG_SHUTDOWN_DRAIN`, default 0 = old immediate exit): on
+    SIGINT/SIGTERM, let in-flight requests finish for up to N seconds, reject new tasks with
+    `server is shutting down`, autosave finished slots, then leave `start_loop()` and flush
+    live state. If the deadline expires, active requests are cancelled and `flush_prompt_cache()`
+    still saves active slots before `destroy()`. A second Ctrl-C still exits immediately.
+  - `--cache-io-rate N` (`LLAMA_ARG_CACHE_IO_RATE`, MiB/s, default 0 = unlimited): paced
+    background context-checkpoint eviction writes between checkpoints by waiting on the
+    eviction condition variable (no checkpoint lock held while waiting). Streamed state files
+    call `posix_fadvise(DONTNEED)` after writing/reading to release page cache.
+  - `--load-readahead N` (`LLAMA_ARG_LOAD_READAHEAD`, MiB, default 0): while loading mapped
+    tensors, issue a sliding `madvise(POSIX_MADV_WILLNEED)` window of N MiB ahead per file
+    (bypasses the existing all-or-nothing prefetch heuristic for models larger than RAM).
+- Also fixed `flush_prompt_cache()` to save active/cancelled slots (previously skipped while
+  `is_processing()`, losing state on Ctrl-C during generation) and added INFO logging for disk
+  cache/checkpoint operations (writes, reads, copies, removals, timings, MiB/s) from patch 0023
+  follow-up; `update_prompt_cache()` now falls back to direct disk streaming when RAM cache alloc fails.
+- Verification: local `build-local` `llama-server`, `test-server-component` (84 tests / 520
+  assertions / 0 failures, including new `server_queue_drain`), `test-llama-mmap` (493 assertions,
+  1 skipped), `test-arg-parser` OK; synced modified source files to `.104`/`.105` and rebuilt
+  `llama-server` / `ggml-rpc-server` rc=0; `llama-server --help` on `.104` lists all four new
+  flags. User's running `.104:8080` server was not restarted; end-to-end restart with the new
+  flags remains to be verified by the user. Patch exported as
+  `patches/0024-server-autosave-prompts-drain-shutdown-and-smooth-disk-cache-io.patch`.
+- Suggested additions to the 330k launch command (optional, opt-in): `--cache-disk-autosave
+  --shutdown-drain 15 --load-readahead 128`; use `--cache-io-rate 64` only if background
+  checkpoint evictions visibly disturb prefill (throttling not benchmarked yet).
 
 ### Earlier history (compressed)
 

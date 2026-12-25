@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Fri, 25 Dec 2026 20:35:00 +0100
+Subject: [PATCH 22/22] server : bound prompt cache and context checkpoint allocations by memory
+
+- refuse prompt cache states in RAM and on disk larger than half of the
+  available memory, and disk files larger than the disk limit, before
+  resizing any vector; log the skip.
+- cap host context checkpoints at 96 MiB while keeping a reserve for
+  compute and prompt cache, drop the oldest checkpoint of the slot or
+  skip the new one instead of hitting bad_alloc, and catch bad_alloc
+  around checkpoint state writes.
+- Muse-Glimmer Q5_K_XL at -c 330000: a full state or checkpoint is
+  about 2.4 GiB (13 global q8_0 layers plus fixed SWA and draft state),
+  while .104 has only ~1.6-1.8 GiB host headroom; -ctxcp 16 -cram 8192
+  --cache-disk could fail with bad_alloc or Vulkan OOM during long
+  prompts and compactions.
+- tested on .104/.105: safe config -ts 550,450 -ctxcp 2 -cms 8192
+  -cram 0 reuses short prompt checkpoints (19 MiB) on identical and
+  appended prompts; a crafted 1.2 GiB disk cache entry is skipped
+  without allocation.
+
+Assisted-by: deepseek-v4.1-flash-free
+
+---
+ tools/server/server-context.cpp    | 59 +++++++++++++++++++++++++++++++-------
+ tools/server/server-slot-sched.cpp | 27 +++++++++++++++++
+ 2 files changed, 76 insertions(+), 10 deletions(-)
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 0300e7465..d4494db80 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -38,6 +38,7 @@
+ #include <random>
+ #include <utility>
+ #include <fstream>
++#include <new>
+ 
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+@@ -3294,21 +3295,22 @@ private:
+             params_base.cache_disk_path.empty() &&
+             params_base.slot_save_path.empty();
+ 
++        size_t ckpt_need_bytes = 0;
+         if (ckpt_on_device) {
+             const llama_state_seq_flags host_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+-            size_t need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
++            ckpt_need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
+             if (ctx_dft) {
+-                need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
++                ckpt_need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
+             }
+-            if (need_bytes == 0) {
++            if (ckpt_need_bytes == 0) {
+                 ckpt_on_device = false;
+             } else if (params_base.cache_ckpt_device_mib > 0) {
+                 const size_t limit = (size_t) params_base.cache_ckpt_device_mib * 1024ull * 1024ull;
+-                if (need_bytes > limit) {
++                if (ckpt_need_bytes > limit) {
+                     SLT_INF(slot, "context checkpoint (%.3f MiB) exceeds device checkpoint limit (%d MiB), keeping it in host memory\n",
+-                            need_bytes / 1024.0 / 1024.0, params_base.cache_ckpt_device_mib);
++                            ckpt_need_bytes / 1024.0 / 1024.0, params_base.cache_ckpt_device_mib);
+                     ckpt_on_device = false;
+-                } else if (!checkpoint_device_make_room(slot, need_bytes)) {
++                } else if (!checkpoint_device_make_room(slot, ckpt_need_bytes)) {
+                     SLT_WRN(slot, "failed to make room in device checkpoint limit (%d MiB), keeping context checkpoint in host memory\n",
+                             params_base.cache_ckpt_device_mib);
+                     ckpt_on_device = false;
+@@ -3316,13 +3318,50 @@ private:
+             }
+         }
+ 
++        if (!ckpt_on_device) {
++            const llama_state_seq_flags host_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
++            ckpt_need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
++            if (ctx_dft) {
++                ckpt_need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
++            }
++
++            // host checkpoints can grow with the context, keep a reserve for compute and prompt cache
++            auto ckpt_fits = [&]() {
++                const size_t avail = llama_get_memory_available();
++                if (avail == 0) {
++                    return true;
++                }
++                const size_t reserve = std::max<size_t>(256ull * 1024 * 1024, avail / 4);
++                const size_t allowed = avail > reserve ? avail - reserve : 0;
++                return ckpt_need_bytes <= std::min<size_t>(allowed, 96ull * 1024 * 1024);
++            };
++
++            while (!ckpt_fits() && !slot.prompt.checkpoints.empty()) {
++                const auto & old = *slot.prompt.checkpoints.front();
++                SLT_WRN(slot, "erasing oldest context checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB) to make room for a new checkpoint (%.3f MiB)\n",
++                        old.n_tokens, (float) old.size() / 1024 / 1024, (float) ckpt_need_bytes / 1024 / 1024);
++                slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            }
++            if (!ckpt_fits()) {
++                SLT_WRN(slot, "skipping context checkpoint (%.3f MiB): not enough available memory\n",
++                        (float) ckpt_need_bytes / 1024 / 1024);
++                return;
++            }
++        }
++
+         const llama_state_seq_flags ckpt_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
+             (ckpt_on_device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+ 
+-        cur.update_tgt(ctx_tgt, slot.id, ckpt_flags);
+-        cur.update_dft(ctx_dft, slot.id, ckpt_flags);
+-        // stash the draft's speculative state with the checkpoint
+-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
++        try {
++            cur.update_tgt(ctx_tgt, slot.id, ckpt_flags);
++            cur.update_dft(ctx_dft, slot.id, ckpt_flags);
++            // stash the draft's speculative state with the checkpoint
++            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
++        } catch (const std::bad_alloc & e) {
++            SLT_WRN(slot, "failed to allocate context checkpoint (%.3f MiB): %s, skipping\n",
++                    (float) ckpt_need_bytes / 1024 / 1024, e.what());
++            return;
++        }
+ 
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980d8..2d3213cd4 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -5,6 +5,7 @@
+ #include "hash/hash.h"
+ #include "llama.h"
+ #include "log.h"
++#include "../../src/llama-ext.h"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -518,6 +519,12 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
+ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
+     server_prompt_cache_state res;
+ 
++    if (limit_size > 0 && it->size > limit_size) {
++        SRV_WRN("skipping '%s': size %.3f MiB exceeds disk cache limit %.3f MiB\n",
++                it->name.c_str(), it->size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
++        return false;
++    }
++
+     const int64_t t_start = ggml_time_us();
+ 
+     try {
+@@ -528,6 +535,19 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+         cur.size = it->size;
+         const auto header = read_header(in, compat, has_mtmd, cur);
+ 
++        const uint64_t state_size = header.size_main + header.size_drft + header.size_checkpoints;
++        if (limit_size > 0 && state_size > limit_size) {
++            SRV_WRN("skipping '%s': state size %.3f MiB exceeds disk cache limit %.3f MiB\n",
++                    it->name.c_str(), state_size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
++            return false;
++        }
++        const size_t mem_available = llama_get_memory_available();
++        if (mem_available > 0 && state_size > mem_available / 2) {
++            SRV_WRN("skipping '%s': state size %.3f MiB exceeds available memory budget %.3f MiB\n",
++                    it->name.c_str(), state_size / (1024.0 * 1024.0), mem_available / 2 / (1024.0 * 1024.0));
++            return false;
++        }
++
+         res.prompt.tokens = std::move(cur.tokens);
+ 
+         res.data.main.resize(header.size_main);
+@@ -687,6 +707,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         return nullptr;
+     }
+ 
++    const size_t mem_available = llama_get_memory_available();
++    if (mem_available > 0 && state_size_new > mem_available / 2) {
++        SRV_WRN(" - prompt state size %.3f MiB exceeds available memory budget %.3f MiB, skipping\n",
++                state_size_new / (1024.0 * 1024.0), mem_available / 2 / (1024.0 * 1024.0));
++        return nullptr;
++    }
++
+     // remove any cached prompts that are fully contained in the current prompt
+     for (auto it = states.begin(); it != states.end();) {
+         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+-- 
+2.56.1

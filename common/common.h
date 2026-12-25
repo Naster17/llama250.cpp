@@ -524,6 +524,9 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    std::string lazy_tensor = ""; // optional regex pattern of tensors to read on demand
+    bool lazy_evict = false;       // evict lazy token embedding rows from the page cache after use
+    int32_t load_readahead_mib = 0; // prefetch the next N MiB of the mapped model file while loading (0 = disabled)
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -694,9 +697,13 @@ struct common_params {
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     bool    cache_ckpt_device   = false; // keep prompt checkpoints in device (Vulkan/RPC) buffers
     int32_t cache_ckpt_device_mib = 1024; // max total MiB of device prompt checkpoints, -1 = no limit, 0 = disable
+    std::string cache_ckpt_disk_path;       // directory for checkpoints evicted from device buffers, empty = host memory
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    bool    cache_disk_autosave = false;     // save idle slot states to the disk cache without waiting for shutdown
+    int32_t cache_io_rate_mib = 0;           // throttled disk cache/checkpoint write rate in MiB/s, 0 = unlimited
+    int32_t shutdown_drain_sec = 0;          // seconds to finish in-flight requests on shutdown, 0 = immediate
 
     // llama-connect params
     bool        server_connect      = false;
@@ -1414,6 +1421,12 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+struct common_checkpoint_disk_file {
+    std::string path;
+    size_t size = 0;
+    ~common_checkpoint_disk_file();
+};
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1432,6 +1445,10 @@ struct common_prompt_checkpoint {
     std::shared_ptr<void> data_dft_dev;
     size_t data_tgt_dev_size = 0;
     size_t data_dft_dev_size = 0;
+    // optional disk-resident payloads; when set, the tensor bytes live in these
+    // files in the regular host sequence-state layout
+    std::shared_ptr<common_checkpoint_disk_file> data_tgt_disk;
+    std::shared_ptr<common_checkpoint_disk_file> data_dft_disk;
     uint64_t device_order = 0; // creation order of the device snapshot, 0 = host
 
     // shared_ptr keeps the checkpoint copyable/movable while serializing
@@ -1444,8 +1461,12 @@ struct common_prompt_checkpoint {
     std::vector<uint8_t> data_spec;
 
     size_t size() const;
+    size_t host_size() const;
+    size_t tgt_size() const;
+    size_t dft_size() const;
     size_t device_size() const;
     bool has_device() const;
+    bool has_disk() const;
     uint64_t get_device_order() const;
     int64_t get_n_tokens() const;
 
@@ -1455,6 +1476,14 @@ struct common_prompt_checkpoint {
     // copy device-resident tensor payloads to regular host memory and free the
     // device buffers; returns false if any payload could not be materialized
     bool to_host();
+
+    // move device-resident tensor payloads to temporary files in `directory`,
+    // freeing the device buffers; returns false if a payload could not be written
+    bool spill_to_disk(const std::string & directory);
+
+    // append the host-layout target/draft payload to a stream
+    bool write_tgt(std::ostream & os) const;
+    bool write_dft(std::ostream & os) const;
 
     void update_pos(
             int64_t n_tokens,

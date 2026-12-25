@@ -1088,6 +1088,40 @@ static void test_server_queue_deferred_order(testing & t) {
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
+static void test_server_queue_drain(testing & t) {
+    server_queue queue;
+
+    int n_updates = 0;
+    std::vector<int> order;
+
+    queue.on_new_task([&](server_task && task, bool) {
+        order.push_back(task.id);
+        return true;
+    });
+    queue.on_drain_check([&]() {
+        return n_updates >= 2;
+    });
+    queue.on_update_slots([&]() {
+        n_updates++;
+        if (n_updates == 1) {
+            queue.request_drain(5000);
+        }
+    });
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = 1;
+    queue.post(std::move(task));
+
+    queue.start_loop();
+
+    t.assert_true("in-flight work finished before drain completed", n_updates >= 2);
+    t.assert_true("posted task was processed once", order == std::vector<int>({ 1 }));
+    t.assert_true("drain state is visible", queue.is_draining());
+
+    // new tasks posted during the drain are still rejected by the main loop until terminate()
+    queue.terminate();
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -1903,6 +1937,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_drain",              test_server_queue_drain);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

@@ -341,6 +341,10 @@ extern "C" {
         enum llama_load_mode  load_mode;  // how to load the model
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
+        const char * lazy_tensor; // optional regex pattern of tensors to read on demand (requires mmap and lazy_mode != off)
+        bool         lazy_evict;  // evict lazy token embedding rows from the page cache after use
+
+        uint32_t load_readahead_mib; // prefetch the next N MiB of the mapped model file while loading (0 = disabled)
 
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
@@ -1019,6 +1023,35 @@ extern "C" {
                       size_t   meta_size,
                       uint8_t * dst,
                       size_t   size);
+
+    // Stream the raw sequence-state layout (io_magic, seq_id and the state
+    // written by llama_state_seq_get_data_ext) to/from a file without a full
+    // host buffer. offset 0 creates/truncates the file, a non-zero offset
+    // writes/reads at that position in an existing file. Returns the number
+    // of bytes transferred, 0 on failure.
+    LLAMA_API size_t llama_state_seq_get_data_file(
+            struct llama_context * ctx,
+                      const char * filepath,
+                      size_t       offset,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_set_data_file(
+            struct llama_context * ctx,
+                      const char * filepath,
+                      size_t       offset,
+                      size_t       size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
+    // Write the host-layout sequence-state stream of an independent device
+    // snapshot (metadata and tensor payload) into a file at `offset`.
+    LLAMA_API size_t llama_state_seq_device_to_file(
+                     const void * device,
+               const uint8_t * meta,
+                      size_t   meta_size,
+                      const char * filepath,
+                      size_t   offset);
 
     LLAMA_API void llama_state_seq_device_free(void * device);
 

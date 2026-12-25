@@ -265,6 +265,10 @@ static void check_mmap_populate(testing & t, const std::filesystem::path & path)
         return;
     }
     t.assert_equal("all pages resident", n_pages, resident_pages(mapping.addr(), test_file_size));
+
+    t.assert_true("evict lazy range", mapping.evict(0, test_file_size));
+    t.assert_equal("no resident pages after evict", (size_t) 0, resident_pages(mapping.addr(), test_file_size));
+    t.assert_true("data after evict", matches((const uint8_t *) mapping.addr() + test_file_size - 31, test_file_size - 31, 31));
 #else
     t.assert_true("no populate", !mapping.populate(0, test_file_size));
 #endif

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -82,12 +83,18 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    size_t load_readahead_bytes = 0;
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+
+        void set_pattern(const char * pattern);
+        bool matches(const std::string & name) const {
+            return has_pattern && std::regex_search(name, pattern);
+        }
 
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
@@ -124,6 +131,8 @@ struct llama_model_loader {
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
+        std::regex                             pattern;
+        bool                                   has_pattern = false;
     } lazy;
 
     llama_files files;

@@ -84,8 +84,9 @@ struct server_prompt_cache_state {
     size_t size() const {
         size_t res = data.size();
 
+        // device and disk payloads are accounted for separately; only host memory counts here
         for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt->size();
+            res += ckpt->host_size();
         }
 
         return res;
@@ -126,6 +127,15 @@ struct server_prompt_cache_disk {
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
     bool save(const server_prompt_cache_state & state);
+
+    // streams the live context state directly to disk without a full host buffer
+    bool save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq);
+
+    // restores a matching saved prompt directly into the live context from disk
+    // found is set when a better match than n_prefix_min/f_keep_min was found
+    bool load_into_context(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min,
+                           llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
+                           server_prompt & prompt_out, bool & found);
 
     // loads the saved prompt that shares the longest prefix with the tokens
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this

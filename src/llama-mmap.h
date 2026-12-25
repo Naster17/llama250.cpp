@@ -37,6 +37,9 @@ struct llama_file {
     void write_raw(const void * ptr, size_t len) const;
     void write_u32(uint32_t val) const;
 
+    // flush buffered writes and tell the kernel the file pages are no longer needed
+    void fadvise_dontneed() const;
+
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
@@ -59,6 +62,12 @@ struct llama_mmap {
 
     // fault in [first, last) and wait for the reads; false if it did not (no MADV_POPULATE_READ, or NUMA)
     bool populate(size_t first, size_t last);
+
+    // drop the page cache for [first, last); false if the platform does not support it
+    bool evict(size_t first, size_t last);
+
+    // start asynchronous readahead for [first, last); false if the platform does not support it
+    bool prefetch(size_t first, size_t last);
 
     void unmap_fragment(size_t first, size_t last);
 

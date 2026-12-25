@@ -136,6 +136,24 @@ void server_queue::terminate() {
     condition_tasks.notify_all();
 }
 
+void server_queue::request_drain(int64_t timeout_ms) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!running || draining) {
+        return;
+    }
+    draining = true;
+    drain_wake = true;
+    drain_deadline_ms = ggml_time_ms() + std::max<int64_t>(timeout_ms, 0);
+    QUE_INF("shutdown drain requested (timeout = %.1f s, active tasks = %zu)\n",
+            timeout_ms / 1000.0, queue_tasks.size());
+    condition_tasks.notify_all();
+}
+
+bool server_queue::is_draining() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    return draining;
+}
+
 bool server_queue::process_new_tasks(bool is_yielding) {
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -289,7 +307,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0 || n_inflight > 0) {
+        if (idle_sleep_ms < 0 || n_inflight > 0 || draining) {
             return false;
         }
         int64_t now = ggml_time_ms();
@@ -316,6 +334,35 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             time_last_task = std::min(now, time_last_task + (now - t_update_slots));
         }
 
+        // complete or time out a graceful shutdown drain
+        {
+            bool drain_done = false;
+            bool drain_timeout = false;
+            bool drain_req = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex_tasks);
+                drain_req = draining;
+                if (drain_req) {
+                    drain_timeout = ggml_time_ms() >= drain_deadline_ms;
+                }
+            }
+            if (!drain_timeout && drain_req) {
+                drain_done = !callback_drain_ready || callback_drain_ready();
+            }
+            if (drain_done) {
+                QUE_INF("%s", "shutdown drain complete, all requests finished\n");
+                std::unique_lock<std::mutex> lock(mutex_tasks);
+                running = false;
+                break;
+            }
+            if (drain_timeout) {
+                QUE_WRN("%s", "shutdown drain timeout reached, cancelling active requests\n");
+                std::unique_lock<std::mutex> lock(mutex_tasks);
+                running = false;
+                break;
+            }
+        }
+
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -334,7 +381,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 req_stop_sleeping = false;
                 // wait until we are requested to exit sleeping state
                 condition_tasks.wait(lock, [&]{
-                    return (!running || req_stop_sleeping);
+                    return (!running || req_stop_sleeping || draining);
                 });
                 if (!running) { // may changed during sleep
                     break; // terminate
@@ -352,10 +399,19 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || drain_wake);
                 });
                 if (res) {
+                    drain_wake = false;
                     break; // new task arrived or terminate
+                }
+                const bool drain_now = draining;
+                if (callback_idle_tick) {
+                    lock.unlock();
+                    callback_idle_tick();
+                }
+                if (drain_now) {
+                    break; // re-check drain completion and the deadline
                 }
                 // otherwise, loop again to check sleeping condition
             }

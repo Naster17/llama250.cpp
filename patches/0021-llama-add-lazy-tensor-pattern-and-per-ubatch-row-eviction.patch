@@ -1,0 +1,647 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Fri, 25 Dec 2026 19:11:36 +0100
+Subject: [PATCH 21/21] llama : add lazy tensor pattern and per-ubatch row eviction
+
+- add --lazy-tensor PATTERN to read matching tensors on demand from the
+  mapped file instead of keeping them resident, bypassing the 4 GiB auto
+  threshold; matched tensors are forced to CPU mapped buffers.
+- add --lazy-evict to drop the page cache of lazy token embedding rows
+  after each ubatch with MADV_DONTNEED and POSIX_FADV_DONTNEED.
+- Muse IQ3_S on BC-250 split with .105 RPC: pp512 190.1 -> 187.6 t/s
+  (-1.3%), tg128 17.69 -> 17.47 t/s (-1.2%); token_embd resident
+  1871 MiB -> 0 MiB while total system Cached/MemAvailable stayed the
+  same because other mapped file pages refilled the page cache.
+
+Assisted-by: deepseek-v4.1-flash-free
+---
+ common/arg.cpp                    | 15 ++++++++
+ common/common.cpp                 |  2 ++
+ common/common.h                   |  2 ++
+ include/llama.h                   |  2 ++
+ src/llama-context.cpp             |  4 +++
+ src/llama-mmap.cpp                | 49 +++++++++++++++++++++++++
+ src/llama-mmap.h                  |  3 ++
+ src/llama-model-loader.cpp        | 17 +++++++--
+ src/llama-model-loader.h          |  8 +++++
+ src/llama-model.cpp               | 76 +++++++++++++++++++++++++++++++++++++++
+ src/llama-model.h                 |  3 ++
+ src/llama.cpp                     |  1 +
+ tests/test-llama-mmap.cpp         |  4 +++
+ tools/llama-bench/llama-bench.cpp | 54 +++++++++++++++++++++++++++-
+ 14 files changed, 237 insertions(+), 3 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 9ff0a7ae6..5a189bb83 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2851,6 +2851,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             else { throw std::invalid_argument("invalid value"); }
+         }
+     ).set_env("LLAMA_ARG_LAZY_MODE"));
++    add_opt(common_arg(
++        {"--lazy-tensor"}, "PATTERN",
++        "regex pattern of tensors to read on demand from the mapped file instead of keeping them resident\n"
++        "forces the matched tensors to CPU mapped buffers; requires mmap and a lazy mode other than off",
++        [](common_params & params, const std::string & value) {
++            params.lazy_tensor = value;
++        }
++    ).set_env("LLAMA_ARG_LAZY_TENSOR"));
++    add_opt(common_arg(
++        {"--lazy-evict"},
++        "drop the page cache of lazy token embedding rows after each ubatch",
++        [](common_params & params) {
++            params.lazy_evict = true;
++        }
++    ).set_env("LLAMA_ARG_LAZY_EVICT"));
+     add_opt(common_arg(
+         {"--numa"}, "TYPE",
+         "attempt optimizations that help on some NUMA systems\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 569009577..1b7570298 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2237,6 +2237,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.split_mode      = params.split_mode;
+     mparams.load_mode       = params.load_mode;
+     mparams.lazy_mode = params.lazy_mode;
++    mparams.lazy_tensor = params.lazy_tensor.empty() ? nullptr : params.lazy_tensor.c_str();
++    mparams.lazy_evict  = params.lazy_evict;
+     mparams.tensor_split    = params.tensor_split;
+     mparams.check_tensors   = params.check_tensors;
+     mparams.use_extra_bufts = !params.no_extra_bufts;
+diff --git a/common/common.h b/common/common.h
+index 5a3d4a128..01afd67e4 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -524,6 +524,8 @@ struct common_params {
+     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
+ 
+     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
++    std::string lazy_tensor = ""; // optional regex pattern of tensors to read on demand
++    bool lazy_evict = false;       // evict lazy token embedding rows from the page cache after use
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+diff --git a/include/llama.h b/include/llama.h
+index 5edd5dc15..994f3d5e4 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -341,6 +341,8 @@ extern "C" {
+         enum llama_load_mode  load_mode;  // how to load the model
+ 
+         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
++        const char * lazy_tensor; // optional regex pattern of tensors to read on demand (requires mmap and lazy_mode != off)
++        bool         lazy_evict;  // evict lazy token embedding rows from the page cache after use
+ 
+         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
+         int32_t main_gpu;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d2c06babd..c78f7e90d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2255,6 +2255,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    if (ubatch.token && !ubatch.has_embd()) {
++        model.evict_rows(model.tok_embd, ubatch.token, ubatch.n_tokens);
++    }
++
+     ret = GGML_STATUS_SUCCESS;
+ 
+     return res;
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 032140c6f..d80893e30 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -711,6 +711,9 @@ struct llama_mmap::impl {
+ #ifdef _POSIX_MAPPED_FILES
+     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+     bool populate_enabled = false;
++#ifdef __linux__
++    int fd_evict = -1;
++#endif
+ 
+     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+         size = file->size();
+@@ -732,6 +735,9 @@ struct llama_mmap::impl {
+         if (addr == MAP_FAILED) {
+             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
+         }
++#ifdef __linux__
++        fd_evict = dup(fd);
++#endif
+ 
+         // page-aligned madvise over [beg, end), clamped to the file
+         auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
+@@ -773,6 +779,30 @@ struct llama_mmap::impl {
+         return true;
+     }
+ 
++    bool evict(size_t first, size_t last) {
++        if (!page_align(first, last)) {
++            return false;
++        }
++        bool ok = false;
++#if defined(MADV_DONTNEED)
++        if (madvise((char *) addr + first, last - first, MADV_DONTNEED)) {
++            LLAMA_LOG_DEBUG("madvise(.., MADV_DONTNEED) failed: %s\n", strerror(errno));
++        } else {
++            ok = true;
++        }
++#endif
++#ifdef __linux__
++        if (fd_evict >= 0) {
++            if (posix_fadvise(fd_evict, first, last - first, POSIX_FADV_DONTNEED)) {
++                LLAMA_LOG_DEBUG("posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n", strerror(errno));
++            } else {
++                ok = true;
++            }
++        }
++#endif
++        return ok;
++    }
++
+     bool populate(size_t first, size_t last) {
+ #if defined(__linux__) && defined(MADV_POPULATE_READ)
+         if (!populate_enabled || !page_align(first, last)) {
+@@ -843,6 +873,11 @@ struct llama_mmap::impl {
+     }
+ 
+     ~impl() {
++#ifdef __linux__
++        if (fd_evict >= 0) {
++            close(fd_evict);
++        }
++#endif
+         for (const auto & frag : mapped_fragments) {
+             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
+                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+@@ -901,6 +936,12 @@ struct llama_mmap::impl {
+         }
+     }
+ 
++    bool evict(size_t first, size_t last) {
++        GGML_UNUSED(first);
++        GGML_UNUSED(last);
++        return false;
++    }
++
+     bool populate(size_t first, size_t last) {
+         GGML_UNUSED(first);
+         GGML_UNUSED(last);
+@@ -936,6 +977,13 @@ struct llama_mmap::impl {
+         throw std::runtime_error("mmap not supported");
+     }
+ 
++    bool evict(size_t first, size_t last) {
++        GGML_UNUSED(first);
++        GGML_UNUSED(last);
++
++        return false;
++    }
++
+     bool populate(size_t first, size_t last) {
+         GGML_UNUSED(first);
+         GGML_UNUSED(last);
+@@ -963,6 +1011,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
+ void * llama_mmap::addr() const { return pimpl->addr; }
+ 
+ bool llama_mmap::populate(size_t first, size_t last) { return pimpl->populate(first, last); }
++bool llama_mmap::evict(size_t first, size_t last) { return pimpl->evict(first, last); }
+ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+ 
+ #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index faf39f228..aac89ad84 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -60,6 +60,9 @@ struct llama_mmap {
+     // fault in [first, last) and wait for the reads; false if it did not (no MADV_POPULATE_READ, or NUMA)
+     bool populate(size_t first, size_t last);
+ 
++    // drop the page cache for [first, last); false if the platform does not support it
++    bool evict(size_t first, size_t last);
++
+     void unmap_fragment(size_t first, size_t last);
+ 
+     static const bool SUPPORTED;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b4d..a000d5079 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1189,14 +1189,27 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
+     return ggml_backend_dev_buffer_type(cpu_dev);
+ }
+ 
++void llama_model_loader::lazy_read::set_pattern(const char * pattern) {
++    has_pattern = pattern != nullptr && pattern[0] != '\0';
++    if (has_pattern) {
++        try {
++            this->pattern = std::regex(pattern);
++        } catch (const std::regex_error & e) {
++            throw std::runtime_error(format("invalid lazy tensor pattern '%s': %s", pattern, e.what()));
++        }
++    }
++}
++
+ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+     if (mode == LLAMA_LAZY_MODE_OFF) {
+         return false;
+     }
+ 
++    const bool matched = matches(name);
++
+     // do not lazy-read small tensors, it has significant overhead and is not worth it
+     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
+-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
++    if (!matched && mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+         return false;
+     }
+ 
+@@ -1504,7 +1517,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         return NULL;
+     }
+ 
+-    if (flags & TENSOR_READ_LAZY) {
++    if ((flags & TENSOR_READ_LAZY) || lazy.matches(tn.str())) {
+         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+     }
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 4fce1ea67..e8d887fb7 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -12,6 +12,7 @@
+ #include <cstddef>
+ #include <cstring>
+ #include <map>
++#include <regex>
+ #include <set>
+ #include <stdexcept>
+ #include <unordered_map>
+@@ -89,6 +90,11 @@ struct llama_model_loader {
+         // set by the caller before the create_tensor() calls
+         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+ 
++        void set_pattern(const char * pattern);
++        bool matches(const std::string & name) const {
++            return has_pattern && std::regex_search(name, pattern);
++        }
++
+         // decide whether this tensor is read lazily
+         // pass w to also record it, or nullptr to only ask
+         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+@@ -124,6 +130,8 @@ struct llama_model_loader {
+     private:
+         std::map<uint32_t, llama_mmap::ranges> ranges;
+         std::set<std::string>                  tensors;
++        std::regex                             pattern;
++        bool                                   has_pattern = false;
+     } lazy;
+ 
+     llama_files files;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 9ee815175..dac589d1b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1499,6 +1499,9 @@ struct llama_model::impl {
+ 
+     // bytes of the tensors that are read on demand from the mapped file
+     size_t lazy_size = 0;
++    bool   lazy_evict = false;
++    mutable bool lazy_evict_logged = false;
++    std::unordered_set<const ggml_tensor *> lazy_tensors;
+ 
+     buft_list_t cpu_buft_list;
+     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
+@@ -2269,6 +2272,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    pimpl->lazy_evict = params.lazy_evict;
++    for (const auto & kv : tensors_by_name) {
++        if (ml.lazy.has(kv.second)) {
++            pimpl->lazy_tensors.insert(kv.second);
++        }
++    }
++
+     if (per_layer_tok_embd_s) {
+         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+     }
+@@ -2760,6 +2770,70 @@ size_t llama_model::lazy_size() const {
+     return pimpl->lazy_size;
+ }
+ 
++bool llama_model::evict_rows(const ggml_tensor * t, const int32_t * rows, size_t n_rows) const {
++    if (!pimpl->lazy_evict || !t || !rows || n_rows == 0 || pimpl->lazy_tensors.count(t) == 0) {
++        return false;
++    }
++    if (!ggml_is_matrix(t) || !t->data) {
++        return false;
++    }
++
++    const uintptr_t data_addr = (uintptr_t) t->data;
++    size_t map_idx = pimpl->mappings.size();
++    for (size_t i = 0; i < pimpl->mappings.size(); ++i) {
++        const uintptr_t base = (uintptr_t) pimpl->mappings[i]->addr();
++        if (data_addr >= base && data_addr < base + pimpl->mappings[i]->size()) {
++            map_idx = i;
++            break;
++        }
++    }
++    if (map_idx == pimpl->mappings.size()) {
++        return false;
++    }
++
++    const uintptr_t map_base = (uintptr_t) pimpl->mappings[map_idx]->addr();
++    const size_t data_off = (size_t) (data_addr - map_base);
++    const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
++    if (row_bytes == 0 || t->nb[1] == 0) {
++        return false;
++    }
++
++    std::vector<std::pair<size_t, size_t>> ranges;
++    ranges.reserve(n_rows);
++    for (size_t i = 0; i < n_rows; ++i) {
++        const int32_t row = rows[i];
++        if (row < 0 || row >= t->ne[1]) {
++            continue;
++        }
++        const size_t beg = data_off + (size_t) row * t->nb[1];
++        ranges.emplace_back(beg, beg + row_bytes);
++    }
++    if (ranges.empty()) {
++        return false;
++    }
++
++    std::sort(ranges.begin(), ranges.end());
++    bool ok = false;
++    size_t beg = ranges[0].first;
++    size_t end = ranges[0].second;
++    for (size_t i = 1; i < ranges.size(); ++i) {
++        if (ranges[i].first <= end) {
++            end = std::max(end, ranges[i].second);
++        } else {
++            ok |= pimpl->mappings[map_idx]->evict(beg, end);
++            beg = ranges[i].first;
++            end = ranges[i].second;
++        }
++    }
++    ok |= pimpl->mappings[map_idx]->evict(beg, end);
++    if (ok && !pimpl->lazy_evict_logged) {
++        pimpl->lazy_evict_logged = true;
++        LLAMA_LOG_INFO("%s: lazy eviction enabled for %s\n", __func__, ggml_get_name(t));
++    }
++    LLAMA_LOG_DEBUG("%s: evicted %zu rows of %s\n", __func__, n_rows, ggml_get_name(t));
++    return ok;
++}
++
+ uint64_t llama_model::n_elements() const {
+     return pimpl->n_elements;
+ }
+@@ -3357,6 +3431,8 @@ llama_model_params llama_model_default_params() {
+         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
+         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
+         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
++        /*.lazy_tensor                 =*/ nullptr,
++        /*.lazy_evict                  =*/ false,
+         /*.main_gpu                    =*/ 0,
+         /*.tensor_split                =*/ nullptr,
+         /*.progress_callback           =*/ nullptr,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index ec15ae71f..38065cc85 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1059,6 +1059,9 @@ struct llama_model {
+     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
+     size_t lazy_size() const;
+ 
++    // drop the page cache of the given rows of a lazy tensor
++    bool evict_rows(const struct ggml_tensor * t, const int32_t * rows, size_t n_rows) const;
++
+     // total number of parameters in the model
+     uint64_t n_elements() const;
+ 
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7dc4..f415b15e6 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -320,6 +320,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+ 
+         ml.lazy.mode = params.lazy_mode;
++        ml.lazy.set_pattern(params.lazy_tensor);
+ 
+         ml.print_info();
+         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
+diff --git a/tests/test-llama-mmap.cpp b/tests/test-llama-mmap.cpp
+index 68243acd8..a7f3bb054 100644
+--- a/tests/test-llama-mmap.cpp
++++ b/tests/test-llama-mmap.cpp
+@@ -265,6 +265,10 @@ static void check_mmap_populate(testing & t, const std::filesystem::path & path)
+         return;
+     }
+     t.assert_equal("all pages resident", n_pages, resident_pages(mapping.addr(), test_file_size));
++
++    t.assert_true("evict lazy range", mapping.evict(0, test_file_size));
++    t.assert_equal("no resident pages after evict", (size_t) 0, resident_pages(mapping.addr(), test_file_size));
++    t.assert_true("data after evict", matches((const uint8_t *) mapping.addr() + test_file_size - 31, test_file_size - 31, 31));
+ #else
+     t.assert_true("no populate", !mapping.populate(0, test_file_size));
+ #endif
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 006c61062..b959356e9 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -355,6 +355,8 @@ struct cmd_params {
+     std::vector<llama_split_mode>    split_mode;
+     std::vector<llama_load_mode>     load_mode;
+     std::vector<llama_lazy_mode>     lazy_mode;
++    std::string                      lazy_tensor;
++    bool                             lazy_evict;
+     std::vector<int>                 main_gpu;
+     std::vector<bool>                no_kv_offload;
+     std::vector<llama_flash_attn_type> flash_attn;
+@@ -401,6 +403,8 @@ static const cmd_params cmd_params_defaults = {
+     /* split_mode           */ { LLAMA_SPLIT_MODE_LAYER },
+     /* load_mode            */ { LLAMA_LOAD_MODE_AUTO },
+     /* lazy_mode            */ { LLAMA_LAZY_MODE_AUTO },
++    /* lazy_tensor          */ "",
++    /* lazy_evict           */ false,
+     /* main_gpu             */ { 0 },
+     /* no_kv_offload        */ { false },
+     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
+@@ -479,6 +483,8 @@ static void print_usage(int /* argc */, char ** argv) {
+     printf("  -dev, --device <dev0/dev1/...>                    (default: auto)\n");
+     printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
+     printf("  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
++    printf("  --lazy-tensor <regex>                             (default: none)\n");
++    printf("  --lazy-evict                                      (default: %s)\n", cmd_params_defaults.lazy_evict ? "on" : "off");
+     printf("  -embd, --embeddings <0|1>                         (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
+     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
+     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
+@@ -510,6 +516,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+     params.progress             = cmd_params_defaults.progress;
+     params.no_warmup            = cmd_params_defaults.no_warmup;
+     params.offline              = cmd_params_defaults.offline;
++    params.lazy_tensor          = cmd_params_defaults.lazy_tensor;
++    params.lazy_evict           = cmd_params_defaults.lazy_evict;
+ 
+     if (const char * env = getenv("HF_TOKEN")) {
+         params.hf_token = env;
+@@ -804,6 +812,14 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                     break;
+                 }
+                 params.lazy_mode.insert(params.lazy_mode.end(), modes.begin(), modes.end());
++            } else if (arg == "--lazy-tensor") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                params.lazy_tensor = argv[i];
++            } else if (arg == "--lazy-evict") {
++                params.lazy_evict = true;
+             } else if (arg == "-mg" || arg == "--main-gpu") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -1197,6 +1213,8 @@ struct cmd_params_instance {
+     llama_split_mode   split_mode;
+     llama_load_mode    load_mode;
+     llama_lazy_mode    lazy_mode;
++    std::string        lazy_tensor;
++    bool               lazy_evict;
+     int                main_gpu;
+     bool               no_kv_offload;
+     llama_flash_attn_type flash_attn;
+@@ -1220,6 +1238,8 @@ struct cmd_params_instance {
+         mparams.split_mode    = split_mode;
+         mparams.load_mode     = load_mode;
+         mparams.lazy_mode     = lazy_mode;
++        mparams.lazy_tensor    = lazy_tensor.empty() ? nullptr : lazy_tensor.c_str();
++        mparams.lazy_evict     = lazy_evict;
+         mparams.main_gpu      = main_gpu;
+         mparams.tensor_split  = tensor_split.data();
+         mparams.no_host       = no_host;
+@@ -1269,6 +1289,7 @@ struct cmd_params_instance {
+                split_mode == other.split_mode &&
+                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
+                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
++               lazy_tensor == other.lazy_tensor && lazy_evict == other.lazy_evict &&
+                devices == other.devices && no_host == other.no_host && repack == other.repack &&
+                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
+     }
+@@ -1345,6 +1366,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .split_mode            = */ sm,
+                 /* .load_mode             = */ lm,
+                 /* .lazy_mode             = */ lzm,
++                /* .lazy_tensor           = */ params.lazy_tensor,
++                /* .lazy_evict            = */ params.lazy_evict,
+                 /* .main_gpu              = */ mg,
+                 /* .no_kv_offload         = */ nkvo,
+                 /* .flash_attn            = */ fa,
+@@ -1383,6 +1406,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .split_mode            = */ sm,
+                 /* .load_mode             = */ lm,
+                 /* .lazy_mode             = */ lzm,
++                /* .lazy_tensor           = */ params.lazy_tensor,
++                /* .lazy_evict            = */ params.lazy_evict,
+                 /* .main_gpu              = */ mg,
+                 /* .no_kv_offload         = */ nkvo,
+                 /* .flash_attn            = */ fa,
+@@ -1421,6 +1446,8 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .split_mode            = */ sm,
+                 /* .load_mode             = */ lm,
+                 /* .lazy_mode             = */ lzm,
++                /* .lazy_tensor           = */ params.lazy_tensor,
++                /* .lazy_evict            = */ params.lazy_evict,
+                 /* .main_gpu              = */ mg,
+                 /* .no_kv_offload         = */ nkvo,
+                 /* .flash_attn            = */ fa,
+@@ -1464,6 +1491,8 @@ struct test {
+     llama_split_mode         split_mode;
+     llama_load_mode          load_mode;
+     llama_lazy_mode          lazy_mode;
++    std::string              lazy_tensor;
++    bool                     lazy_evict;
+     int                      main_gpu;
+     bool                     no_kv_offload;
+     llama_flash_attn_type    flash_attn;
+@@ -1505,6 +1534,8 @@ struct test {
+         split_mode     = inst.split_mode;
+         load_mode      = inst.load_mode;
+         lazy_mode      = inst.lazy_mode;
++        lazy_tensor    = inst.lazy_tensor;
++        lazy_evict     = inst.lazy_evict;
+         main_gpu       = inst.main_gpu;
+         no_kv_offload  = inst.no_kv_offload;
+         flash_attn     = inst.flash_attn;
+@@ -1574,6 +1605,7 @@ struct test {
+             "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
+             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
+             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
++            "lazy_tensor",    "lazy_evict",
+             "embeddings",
+             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+             "n_prompt",       "n_gen",          "n_depth",
+@@ -1593,7 +1625,7 @@ struct test {
+             return INT;
+         }
+         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
+-            field == "embeddings" || field == "no_host" || field == "repack") {
++            field == "embeddings" || field == "no_host" || field == "repack" || field == "lazy_evict") {
+             return BOOL;
+         }
+         if (field == "avg_ts" || field == "stddev_ts") {
+@@ -1670,6 +1702,8 @@ struct test {
+                                             tensor_buft_overrides_str,
+                                             llama_load_mode_name(load_mode),
+                                             lazy_mode_str(lazy_mode),
++                                            lazy_tensor,
++                                            std::to_string(lazy_evict),
+                                             std::to_string(embeddings),
+                                             std::to_string(no_op_offload),
+                                             std::to_string(no_host),
+@@ -1852,6 +1886,12 @@ struct markdown_printer : public printer {
+         if (field == "load_mode") {
+             return 10;
+         }
++        if (field == "lazy_tensor") {
++            return -20;
++        }
++        if (field == "lazy_evict") {
++            return 4;
++        }
+         if (field == "flash_attn") {
+             return 3;
+         }
+@@ -1898,6 +1938,12 @@ struct markdown_printer : public printer {
+         if (field == "load_mode") {
+             return "lm";
+         }
++        if (field == "lazy_tensor") {
++            return "lazy_tensor";
++        }
++        if (field == "lazy_evict") {
++            return "lzev";
++        }
+         if (field == "embeddings") {
+             return "embd";
+         }
+@@ -1994,6 +2040,12 @@ struct markdown_printer : public printer {
+         if (params.lazy_mode.size() > 1 || params.lazy_mode != cmd_params_defaults.lazy_mode) {
+             fields.emplace_back("lazy_mode");
+         }
++        if (!params.lazy_tensor.empty()) {
++            fields.emplace_back("lazy_tensor");
++        }
++        if (params.lazy_evict != cmd_params_defaults.lazy_evict) {
++            fields.emplace_back("lazy_evict");
++        }
+         if (params.embeddings.size() > 1 || params.embeddings != cmd_params_defaults.embeddings) {
+             fields.emplace_back("embeddings");
+         }
+-- 
+2.56.1
+

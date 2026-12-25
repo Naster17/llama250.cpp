@@ -197,6 +197,8 @@ struct llama_context {
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_seq_device_supported(llama_seq_id seq_id, llama_state_seq_flags flags);
+    size_t state_seq_get_data_file(llama_seq_id seq_id, const char * filepath, size_t offset, llama_state_seq_flags flags);
+    size_t state_seq_set_data_file(llama_seq_id seq_id, const char * filepath, size_t offset, size_t size, llama_state_seq_flags flags);
     size_t state_seq_get_data_device(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, void ** device);
     size_t state_seq_set_data_device(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, const void * device);
 

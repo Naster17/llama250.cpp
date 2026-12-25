@@ -1189,14 +1189,27 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
+void llama_model_loader::lazy_read::set_pattern(const char * pattern) {
+    has_pattern = pattern != nullptr && pattern[0] != '\0';
+    if (has_pattern) {
+        try {
+            this->pattern = std::regex(pattern);
+        } catch (const std::regex_error & e) {
+            throw std::runtime_error(format("invalid lazy tensor pattern '%s': %s", pattern, e.what()));
+        }
+    }
+}
+
 bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
     if (mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
 
+    const bool matched = matches(name);
+
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+    if (!matched && mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }
 
@@ -1504,7 +1517,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    if ((flags & TENSOR_READ_LAZY) || lazy.matches(tn.str())) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
@@ -1868,6 +1881,9 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // sliding prefetch window per file for --load-readahead: madvise(WILLNEED) issues asynchronous reads
+    std::vector<size_t> readahead_end(mappings.size(), 0);
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
@@ -1890,6 +1906,17 @@ bool llama_model_loader::load_all_data(
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
+            if (load_readahead_bytes > 0 && !lazy.has(cur)) {
+                size_t first = weight->offs;
+                const size_t end = std::min(mapping->size(), weight->offs + n_size + load_readahead_bytes);
+                if (end > readahead_end[weight->idx]) {
+                    first = std::max(first, readahead_end[weight->idx]);
+                    if (first < end) {
+                        mapping->prefetch(first, end);
+                        readahead_end[weight->idx] = end;
+                    }
+                }
+            }
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
