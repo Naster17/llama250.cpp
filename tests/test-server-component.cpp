@@ -564,6 +564,60 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+static void test_checkpoint_payload_file(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-checkpoint-payload-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    auto read_all = [](const fs::path & path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_all = [](const fs::path & path, const std::string & data) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(data.data(), (std::streamsize) data.size());
+    };
+
+    t.test("host payload at offset", [&](testing & t) {
+        const fs::path dst = dir / "host.bin";
+        write_all(dst, "0123456789");
+
+        common_prompt_checkpoint ckpt;
+        ckpt.data_tgt = { 'A', 'B', 'C', 'D' };
+        t.assert_true("write", ckpt.write_tgt_file(dst.string(), 3));
+        t.assert_true("preserves bytes around the offset", read_all(dst) == "012ABCD789");
+    });
+
+    t.test("disk payload keeps source offset and owner", [&](testing & t) {
+        const fs::path src = dir / "src.bin";
+        const fs::path dst = dir / "dst.bin";
+        write_all(src, "xxHELLOyy");
+        write_all(dst, "1234567890");
+
+        auto ref = std::make_shared<common_checkpoint_file_ref>();
+        ref->path = src.string();
+
+        {
+            auto disk = std::make_shared<common_checkpoint_disk_file>();
+            disk->owner  = ref;
+            disk->offset = 2;
+            disk->size   = 5;
+
+            common_prompt_checkpoint ckpt;
+            ckpt.data_tgt_disk = disk;
+            t.assert_true("write", ckpt.write_tgt_file(dst.string(), 3));
+            t.assert_true("preserves bytes around the offset", read_all(dst) == "123HELLO90");
+        }
+
+        t.assert_true("owner is still alive", fs::exists(src));
+        ref.reset();
+        t.assert_true("owner removes the file", !fs::exists(src));
+    });
+
+    fs::remove_all(dir);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -1928,6 +1982,7 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("checkpoint_payload_file",         test_checkpoint_payload_file);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);

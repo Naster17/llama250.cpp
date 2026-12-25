@@ -129,7 +129,10 @@ struct server_prompt_cache_disk {
     bool save(const server_prompt_cache_state & state);
 
     // streams the live context state directly to disk without a full host buffer
-    bool save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq);
+    // unless force is set, skip the write when an existing saved prefix is close enough
+    // skipped is set when the save was deferred for that reason
+    bool save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
+                           bool force = false, bool * skipped = nullptr);
 
     // restores a matching saved prompt directly into the live context from disk
     // found is set when a better match than n_prefix_min/f_keep_min was found

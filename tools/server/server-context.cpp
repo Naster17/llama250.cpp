@@ -426,6 +426,7 @@ struct server_slot {
     server_tokens::prompt_hash autosave_hash{};
     size_t autosave_n_tokens = 0;
     bool   autosave_valid    = false;
+    bool   autosave_deferred = false;
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
@@ -1264,10 +1265,13 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     // saves idle slot states to the disk cache without waiting for shutdown
+    // full states are large: save after a token growth step, or once the slot stays idle long enough
     void autosave_prompt_cache() {
         if (!params_base.cache_disk_autosave || !prompt_cache || !prompt_cache->disk) {
             return;
         }
+
+        static constexpr int64_t CACHE_DISK_AUTOSAVE_IDLE_US = 5 * 60 * 1000 * 1000LL;
 
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
@@ -1282,21 +1286,30 @@ private:
             }
 
             const auto hash = slot.prompt.tokens.get_hash();
+            bool force = false;
             if (slot.autosave_valid && slot.autosave_n_tokens == n_tokens &&
                 memcmp(slot.autosave_hash.data(), hash.data(), hash.size()) == 0) {
-                continue;
+                if (!slot.autosave_deferred || slot.t_last_used < 0 ||
+                    ggml_time_us() - slot.t_last_used < CACHE_DISK_AUTOSAVE_IDLE_US) {
+                    continue;
+                }
+                force = true;
             }
 
             const int64_t t_start = ggml_time_us();
-            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+            bool skipped = false;
+            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, force, &skipped);
             slot.autosave_hash    = hash;
             slot.autosave_n_tokens = n_tokens;
             slot.autosave_valid   = true;
-            if (ok) {
+            slot.autosave_deferred = ok && skipped;
+            if (ok && !skipped) {
                 SLT_INF(slot, "autosaved prompt to disk cache, n_tokens = %zu, %.2f ms\n",
                         n_tokens, (ggml_time_us() - t_start) / 1000.0);
+            } else if (ok) {
+                SLT_INF(slot, "autosave deferred to disk cache, n_tokens = %zu\n", n_tokens);
             } else {
-                SLT_WRN(slot, "autosave to disk cache skipped, n_tokens = %zu\n", n_tokens);
+                SLT_WRN(slot, "autosave to disk cache failed, n_tokens = %zu\n", n_tokens);
             }
         }
     }
@@ -1316,7 +1329,7 @@ private:
             const bool saved = slot.prompt_save(*prompt_cache);
             if (!saved && prompt_cache->disk) {
                 // stream large live states directly to disk without a host copy
-                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, true);
             }
         }
 
@@ -3542,50 +3555,77 @@ private:
         if (slot.prompt.checkpoints.empty()) {
             return true;
         }
-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+        std::error_code ec;
+        uint64_t file_off = (uint64_t) std::filesystem::file_size(filepath, ec);
+        if (ec) {
+            SLT_WRN(slot, "failed to stat '%s' before appending context checkpoints\n", filepath.c_str());
             return false;
         }
+        const uint64_t start_off = file_off;
+
+        auto append = [&](const void * data, size_t size) {
+            if (size == 0) {
+                return true;
+            }
+            std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+            if (!ofs) {
+                return false;
+            }
+            ofs.write((const char *) data, (std::streamsize) size);
+            ofs.close();
+            if (!ofs.good()) {
+                return false;
+            }
+            file_off += size;
+            return true;
+        };
+
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
         const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
-        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
-        ckpt_write(ofs, &version, sizeof(version), n_written);
-        ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        if (!append(&magic, sizeof(magic)) ||
+            !append(&version, sizeof(version)) ||
+            !append(&count, sizeof(count))) {
+            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+            return false;
+        }
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
-            ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
-            ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
-            ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-
             const uint64_t n_tgt = cur.tgt_size();
-            ckpt_write(ofs, &n_tgt, sizeof(n_tgt), n_written);
+            const uint64_t n_dft = cur.dft_size();
+            if (!append(&cur.n_tokens, sizeof(cur.n_tokens)) ||
+                !append(&cur.pos_min,  sizeof(cur.pos_min)) ||
+                !append(&cur.pos_max,  sizeof(cur.pos_max)) ||
+                !append(&n_tgt, sizeof(n_tgt))) {
+                SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+                return false;
+            }
             if (n_tgt > 0) {
-                if (!cur.write_tgt(ofs)) {
+                if (!cur.write_tgt_file(filepath, file_off)) {
                     SLT_WRN(slot, "failed to write target context checkpoint payload to '%s'\n", filepath.c_str());
                     return false;
                 }
-                n_written += n_tgt;
+                file_off += n_tgt;
             }
-
-            const uint64_t n_dft = cur.dft_size();
-            ckpt_write(ofs, &n_dft, sizeof(n_dft), n_written);
+            if (!append(&n_dft, sizeof(n_dft))) {
+                SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+                return false;
+            }
             if (n_dft > 0) {
-                if (!cur.write_dft(ofs)) {
+                if (!cur.write_dft_file(filepath, file_off)) {
                     SLT_WRN(slot, "failed to write draft context checkpoint payload to '%s'\n", filepath.c_str());
                     return false;
                 }
-                n_written += n_dft;
+                file_off += n_dft;
             }
-
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
+            const uint64_t n_spec = cur.data_spec.size();
+            if (!append(&n_spec, sizeof(n_spec)) ||
+                !append(cur.data_spec.data(), cur.data_spec.size())) {
+                SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+                return false;
+            }
         }
-        ofs.flush();
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
-            return false;
-        }
+        n_written = (size_t) (file_off - start_off);
         SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
                 count, (float) n_written / 1024 / 1024, filepath.c_str());
         return true;

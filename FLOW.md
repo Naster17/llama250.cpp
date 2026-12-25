@@ -1503,6 +1503,24 @@ Key upstream issues/PRs to revisit:
 - Suggested additions to the 330k launch command (optional, opt-in): `--cache-disk-autosave
   --shutdown-drain 15 --load-readahead 128`; use `--cache-io-rate 64` only if background
   checkpoint evictions visibly disturb prefill (throttling not benchmarked yet).
+- Follow-up built into the code, no new flags: full prompt-state disk writes are skipped when
+  the best saved prefix on disk is less than 8192 tokens behind the live state; the first save
+  (no usable disk prefix), growth of at least 8192 tokens, 5 minutes of slot idle time, and
+  graceful drain/shutdown flush still write the full state. This avoids rewriting a ~2.3 GiB
+  330k state on every small turn while bounding lost work on a hard kill to 8192 tokens.
+- Disk-I/O audit follow-up: checkpoint snapshots from device buffers are written directly at
+  the destination file offset (`common_prompt_checkpoint::write_tgt_file` / `write_dft_file`);
+  the `/tmp/llama-ckpt-*.tmp` materialization and second copy are gone. Loading a prompt from
+  disk pins the checkpoint payloads with one hard link to the cache file inode instead of
+  copying ~236 MiB of `.ckpt-*` side files (hard-link failure falls back to copying);
+  `evict_rows()` has a single-row fast path without vector allocation/sort for decoding.
+  Added `checkpoint_payload_file` tests for offset writes and owner cleanup.
+  Verified locally (`test-server-component` 87 tests / 526 assertions, `test-llama-mmap`,
+  `test-arg-parser` pass) and rebuilt `llama-server` on `.104` / `ggml-rpc-server` on `.105` rc=0.
+  Exported as `patches/0025-server-write-checkpoint-payloads-directly-and-defer-full-cache-saves.patch`.
+  Repaired `patches/0024-...patch` (it carried only the 3-line `fadvise_dontneed` hunk) and verified
+  all patches `0001-0025` apply cleanly to upstream `5090ef288` with source dirs matching the
+  working tree; committed on `master` and pushed to `fork/master`.
 
 ### Earlier history (compressed)
 

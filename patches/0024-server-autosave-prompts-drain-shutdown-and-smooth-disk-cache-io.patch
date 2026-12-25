@@ -22,11 +22,374 @@ Subject: [PATCH 24/24] server : autosave prompts, drain shutdown gracefully and
 
 Assisted-by: deepseek-v4.1-flash-free
 ---
- src/llama-mmap.cpp | 4 +++-
- 1 file changed, 3 insertions(+), 1 deletion(-)
+ common/arg.cpp                     |  38 ++++++++++
+ common/common.cpp                  |  73 ++++++++++++++++--
+ common/common.h                    |   5 ++
+ include/llama.h                    |   2 +
+ src/llama-context.cpp              |  21 +++++-
+ src/llama-mmap.cpp                 |  34 +++++++++
+ src/llama-mmap.h                   |   6 ++
+ src/llama-model-loader.cpp         |  14 ++++
+ src/llama-model-loader.h           |   1 +
+ src/llama-model.cpp                |  10 +++
+ tests/test-server-component.cpp    |  35 +++++++++
+ tools/server/server-context.cpp    | 149 ++++++++++++++++++++++++++++++++++---
+ tools/server/server-context.h      |   5 +-
+ tools/server/server-queue.cpp      |  62 ++++++++++++++-
+ tools/server/server-queue.h        |  21 ++++++
+ tools/server/server-slot-sched.cpp | 106 +++++++++++++++++++++-----
+ tools/server/server-slot-sched.h   |   3 +-
+ tools/server/server.cpp            |  10 ++-
+ 18 files changed, 545 insertions(+), 50 deletions(-)
 
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 50b82bd5e..8659a078a 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1827,6 +1827,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_disk_min_tokens = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--cache-disk-autosave"},
++        {"--no-cache-disk-autosave"},
++        string_format("save idle slot states to the disk prompt cache automatically instead of waiting for shutdown (default: %s, requires --cache-disk)", params.cache_disk_autosave ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.cache_disk_autosave = value;
++        }
++    ).set_env("LLAMA_ARG_CACHE_DISK_AUTOSAVE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--cache-io-rate"}, "N",
++        string_format("limit background context checkpoint eviction writes to N MiB/s, to keep prompt processing smooth (default: %d, 0 - unlimited)", params.cache_io_rate_mib),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("cache-io-rate must be non-negative");
++            }
++            params.cache_io_rate_mib = value;
++        }
++    ).set_env("LLAMA_ARG_CACHE_IO_RATE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--shutdown-drain"}, "N",
++        string_format("on SIGINT/SIGTERM wait up to N seconds for in-flight requests to finish and save the context before exiting (default: %d, 0 - exit immediately)", params.shutdown_drain_sec),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("shutdown-drain must be non-negative");
++            }
++            params.shutdown_drain_sec = value;
++        }
++    ).set_env("LLAMA_ARG_SHUTDOWN_DRAIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-kvu", "--kv-unified"},
+         {"-no-kvu", "--no-kv-unified"},
+@@ -2869,6 +2897,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.lazy_tensor = value;
+         }
+     ).set_env("LLAMA_ARG_LAZY_TENSOR"));
++    add_opt(common_arg(
++        {"--load-readahead"}, "N",
++        string_format("prefetch the next N MiB of the mapped model file while loading, using asynchronous readahead (default: %d, 0 - disabled, requires mmap)", params.load_readahead_mib),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("load-readahead must be non-negative");
++            }
++            params.load_readahead_mib = value;
++        }
++    ).set_env("LLAMA_ARG_LOAD_READAHEAD"));
+     add_opt(common_arg(
+         {"--lazy-evict"},
+         "drop the page cache of lazy token embedding rows after each ubatch",
+diff --git a/common/common.cpp b/common/common.cpp
+index 51d016215..13c0d77f7 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2239,6 +2239,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.lazy_mode = params.lazy_mode;
+     mparams.lazy_tensor = params.lazy_tensor.empty() ? nullptr : params.lazy_tensor.c_str();
+     mparams.lazy_evict  = params.lazy_evict;
++    mparams.load_readahead_mib = (uint32_t) params.load_readahead_mib;
+     mparams.tensor_split    = params.tensor_split;
+     mparams.check_tensors   = params.check_tensors;
+     mparams.use_extra_bufts = !params.no_extra_bufts;
+@@ -2998,7 +2999,12 @@ static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
+ common_checkpoint_disk_file::~common_checkpoint_disk_file() {
+     if (!path.empty()) {
+         std::error_code ec;
+-        std::filesystem::remove(path, ec);
++        const bool removed = std::filesystem::remove(path, ec);
++        if (ec) {
++            COM_WRN("failed to remove checkpoint snapshot '%s': %s\n", path.c_str(), ec.message().c_str());
++        } else if (removed) {
++            COM_INF("removed checkpoint snapshot '%s' (%.3f MiB)\n", path.c_str(), size / (1024.0 * 1024.0));
++        }
+     }
+ }
+ 
+@@ -3046,6 +3052,11 @@ size_t common_prompt_checkpoint::size() const {
+     return size_tgt + size_dft + data_spec.size();
+ }
+ 
++size_t common_prompt_checkpoint::host_size() const {
++    std::lock_guard<std::mutex> lock(*state_mutex);
++    return data_tgt.size() + data_dft.size() + data_spec.size();
++}
++
+ size_t common_prompt_checkpoint::tgt_size() const {
+     std::lock_guard<std::mutex> lock(*state_mutex);
+     return data_tgt_dev ? data_tgt_dev_size : data_tgt_disk ? data_tgt_disk->size : data_tgt.size();
+@@ -3225,13 +3236,17 @@ bool common_prompt_checkpoint::spill_to_disk(const std::string & directory) {
+         auto file = std::make_shared<common_checkpoint_disk_file>();
+         file->path = common_prompt_checkpoint_disk_path(directory, suffix);
+         file->size = size;
++        const int64_t t_start = ggml_time_us();
+         {
+             std::lock_guard<std::mutex> lock(*device_mutex);
+             const size_t n = llama_state_seq_device_to_file(dev.get(), meta.data(), meta.size(), file->path.c_str(), 0);
+             if (n != size) {
++                COM_WRN("failed to write checkpoint snapshot to '%s' (%.3f MiB)\n", file->path.c_str(), size / (1024.0 * 1024.0));
+                 return false;
+             }
+         }
++        COM_INF("wrote checkpoint snapshot to '%s' (%.3f MiB, %.2f ms)\n",
++                file->path.c_str(), size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+         out = std::move(file);
+         return true;
+     };
+@@ -3290,7 +3305,15 @@ bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
+         }
+     }
+     if (disk) {
+-        return common_prompt_checkpoint_copy_file_to_stream(disk->path, os);
++        const int64_t t_start = ggml_time_us();
++        const bool ok = common_prompt_checkpoint_copy_file_to_stream(disk->path, os);
++        if (!ok) {
++            COM_WRN("failed to copy checkpoint snapshot '%s' to stream\n", disk->path.c_str());
++        } else {
++            COM_INF("copied checkpoint snapshot '%s' to stream (%.3f MiB, %.2f ms)\n",
++                    disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++        }
++        return ok;
+     }
+ 
+     // device snapshot: materialize to a temporary file in small slices, then append it
+@@ -3310,15 +3333,22 @@ bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
+         std::lock_guard<std::mutex> lock(*state_mutex);
+         size = data_tgt_dev_size;
+     }
++    const int64_t t_start = ggml_time_us();
+     size_t n = 0;
+     {
+         std::lock_guard<std::mutex> lock(*device_mutex);
+         n = llama_state_seq_device_to_file(dev.get(), meta.data(), meta.size(), tmp.string().c_str(), 0);
+     }
+     if (n != size) {
++        COM_WRN("failed to write checkpoint snapshot to temporary file '%s' (%.3f MiB)\n", tmp.string().c_str(), size / (1024.0 * 1024.0));
+         return false;
+     }
+-    return common_prompt_checkpoint_copy_file_to_stream(tmp.string(), os);
++    const bool ok = common_prompt_checkpoint_copy_file_to_stream(tmp.string(), os);
++    if (ok) {
++        COM_INF("streamed checkpoint snapshot via temporary file '%s' (%.3f MiB, %.2f ms)\n",
++                tmp.string().c_str(), size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++    }
++    return ok;
+ }
+ 
+ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
+@@ -3341,7 +3371,15 @@ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
+         }
+     }
+     if (disk) {
+-        return common_prompt_checkpoint_copy_file_to_stream(disk->path, os);
++        const int64_t t_start = ggml_time_us();
++        const bool ok = common_prompt_checkpoint_copy_file_to_stream(disk->path, os);
++        if (!ok) {
++            COM_WRN("failed to copy checkpoint snapshot '%s' to stream\n", disk->path.c_str());
++        } else {
++            COM_INF("copied checkpoint snapshot '%s' to stream (%.3f MiB, %.2f ms)\n",
++                    disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++        }
++        return ok;
+     }
+     static std::atomic<uint64_t> temp_id{1};
+     std::error_code ec;
+@@ -3359,15 +3397,22 @@ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
+         std::lock_guard<std::mutex> lock(*state_mutex);
+         size = data_dft_dev_size;
+     }
++    const int64_t t_start = ggml_time_us();
+     size_t n = 0;
+     {
+         std::lock_guard<std::mutex> lock(*device_mutex);
+         n = llama_state_seq_device_to_file(dev.get(), meta.data(), meta.size(), tmp.string().c_str(), 0);
+     }
+     if (n != size) {
++        COM_WRN("failed to write checkpoint snapshot to temporary file '%s' (%.3f MiB)\n", tmp.string().c_str(), size / (1024.0 * 1024.0));
+         return false;
+     }
+-    return common_prompt_checkpoint_copy_file_to_stream(tmp.string(), os);
++    const bool ok = common_prompt_checkpoint_copy_file_to_stream(tmp.string(), os);
++    if (ok) {
++        COM_INF("streamed checkpoint snapshot via temporary file '%s' (%.3f MiB, %.2f ms)\n",
++                tmp.string().c_str(), size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++    }
++    return ok;
+ }
+ 
+ void common_prompt_checkpoint::update_pos(
+@@ -3532,8 +3577,15 @@ bool common_prompt_checkpoint::load_tgt(
+         }
+     }
+     if (disk) {
++        const int64_t t_start = ggml_time_us();
+         const size_t n = llama_state_seq_set_data_file(ctx, disk->path.c_str(), 0, disk->size, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+-        return n == disk->size;
++        if (n != disk->size) {
++            COM_WRN("failed to load checkpoint snapshot from '%s' (%.3f MiB)\n", disk->path.c_str(), disk->size / (1024.0 * 1024.0));
++            return false;
++        }
++        COM_INF("loaded checkpoint snapshot from '%s' (%.3f MiB, %.2f ms)\n",
++                disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++        return true;
+     }
+ 
+     std::lock_guard<std::mutex> lock(*device_mutex);
+@@ -3568,8 +3620,15 @@ bool common_prompt_checkpoint::load_dft(
+         }
+     }
+     if (disk) {
++        const int64_t t_start = ggml_time_us();
+         const size_t n = llama_state_seq_set_data_file(ctx, disk->path.c_str(), 0, disk->size, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+-        return n == disk->size;
++        if (n != disk->size) {
++            COM_WRN("failed to load checkpoint snapshot from '%s' (%.3f MiB)\n", disk->path.c_str(), disk->size / (1024.0 * 1024.0));
++            return false;
++        }
++        COM_INF("loaded checkpoint snapshot from '%s' (%.3f MiB, %.2f ms)\n",
++                disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++        return true;
+     }
+ 
+     std::lock_guard<std::mutex> lock(*device_mutex);
+diff --git a/common/common.h b/common/common.h
+index 42d1fc486..9aaf86ddb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -526,6 +526,7 @@ struct common_params {
+     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+     std::string lazy_tensor = ""; // optional regex pattern of tensors to read on demand
+     bool lazy_evict = false;       // evict lazy token embedding rows from the page cache after use
++    int32_t load_readahead_mib = 0; // prefetch the next N MiB of the mapped model file while loading (0 = disabled)
+ 
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+@@ -700,6 +701,9 @@ struct common_params {
+     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
++    bool    cache_disk_autosave = false;     // save idle slot states to the disk cache without waiting for shutdown
++    int32_t cache_io_rate_mib = 0;           // throttled disk cache/checkpoint write rate in MiB/s, 0 = unlimited
++    int32_t shutdown_drain_sec = 0;          // seconds to finish in-flight requests on shutdown, 0 = immediate
+ 
+     // llama-connect params
+     bool        server_connect      = false;
+@@ -1457,6 +1461,7 @@ struct common_prompt_checkpoint {
+     std::vector<uint8_t> data_spec;
+ 
+     size_t size() const;
++    size_t host_size() const;
+     size_t tgt_size() const;
+     size_t dft_size() const;
+     size_t device_size() const;
+diff --git a/include/llama.h b/include/llama.h
+index dfe6474bd..976ebaafb 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -344,6 +344,8 @@ extern "C" {
+         const char * lazy_tensor; // optional regex pattern of tensors to read on demand (requires mmap and lazy_mode != off)
+         bool         lazy_evict;  // evict lazy token embedding rows from the page cache after use
+ 
++        uint32_t load_readahead_mib; // prefetch the next N MiB of the mapped model file while loading (0 = disabled)
++
+         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
+         int32_t main_gpu;
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d71dbc34e..dad7f38e9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4569,6 +4569,7 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char *
+     }
+ 
+     try {
++        const int64_t t_start = ggml_time_us();
+         std::unique_ptr<llama_file> file;
+         if (offset == 0) {
+             file = std::make_unique<llama_file>(filepath, "wb");
+@@ -4581,9 +4582,13 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char *
+         io.write(&io_magic, sizeof(io_magic));
+         io.write(&seq_id, sizeof(seq_id));
+         state_seq_write_data(io, seq_id, flags);
+-        return io.n_bytes();
++        const size_t n = io.n_bytes();
++        file->fadvise_dontneed();
++        LLAMA_LOG_INFO("%s: wrote sequence state to '%s' (seq_id = %d, offset = %zu, %.3f MiB, %.2f ms)\n",
++                __func__, filepath, (int) seq_id, offset, n / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
++        return n;
+     } catch (const std::exception & err) {
+-        LLAMA_LOG_ERROR("%s: error writing sequence state file: %s\n", __func__, err.what());
++        LLAMA_LOG_ERROR("%s: error writing sequence state file '%s': %s\n", __func__, filepath, err.what());
+         return 0;
+     }
+ }
+@@ -4594,6 +4599,7 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char *
+     }
+ 
+     std::unique_ptr<llama_io_read_i> io;
++    const int64_t t_start = ggml_time_us();
+     try {
+         llama_file file(filepath, "rb");
+         if (offset > file.size() || size > file.size() - offset) {
+@@ -4615,12 +4621,15 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char *
+         if (n != size) {
+             throw std::runtime_error("sequence state size mismatch");
+         }
++        file.fadvise_dontneed();
++        LLAMA_LOG_INFO("%s: read sequence state from '%s' (seq_id = %d, offset = %zu, %.3f MiB, %.2f ms)\n",
++                __func__, filepath, (int) seq_id, offset, n / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+         return n;
+     } catch (const std::exception & err) {
+         if (io) {
+             io->discard();
+         }
+-        LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
++        LLAMA_LOG_ERROR("%s: error loading sequence state file '%s': %s\n", __func__, filepath, err.what());
+         return 0;
+     }
+ }
+@@ -6010,6 +6019,7 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
+     }
+ 
+     try {
++        const int64_t t_start = ggml_time_us();
+         std::unique_ptr<llama_file> file;
+         if (offset == 0) {
+             file = std::make_unique<llama_file>(filepath, "wb");
+@@ -6053,9 +6063,12 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
+             }
+             pos += chunk.size;
+         }
++        file->fadvise_dontneed();
++        LLAMA_LOG_INFO("%s: wrote device state to '%s' (offset = %zu, %.3f MiB, %.2f ms)\n",
++                __func__, filepath, offset, pos / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+         return pos;
+     } catch (const std::exception & err) {
+-        LLAMA_LOG_ERROR("%s: error writing device state file: %s\n", __func__, err.what());
++        LLAMA_LOG_ERROR("%s: error writing device state file '%s': %s\n", __func__, filepath, err.what());
+         return 0;
+     }
+ }
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
-index 33eacffda..1226ae018 100644
+index d80893e30..1226ae018 100644
 --- a/src/llama-mmap.cpp
 +++ b/src/llama-mmap.cpp
 @@ -442,6 +442,7 @@ struct llama_file::impl {
@@ -45,15 +408,983 @@ index 33eacffda..1226ae018 100644
  };
  
  llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
-@@ -684,7 +686,7 @@ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+@@ -682,6 +684,20 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
+ void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
+ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
  
- void llama_file::fadvise_dontneed() const {
- #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
--    if (pimpl->fd == -1 && pimpl->fp) {
++void llama_file::fadvise_dontneed() const {
++#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
 +    if (pimpl->fd == -1 && pimpl->fp && pimpl->writable) {
-         std::fflush(pimpl->fp);
++        std::fflush(pimpl->fp);
++    }
++    const int fd = file_id();
++    if (fd >= 0) {
++        if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)) {
++            LLAMA_LOG_DEBUG("%s: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n", __func__, strerror(errno));
++        }
++    }
++#endif
++}
++
+ // llama_mmap
+ 
+ #if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
+@@ -803,6 +819,23 @@ struct llama_mmap::impl {
+         return ok;
      }
-     const int fd = file_id();
+ 
++    bool prefetch(size_t first, size_t last) {
++#if defined(POSIX_MADV_WILLNEED)
++        if (!page_align(first, last)) {
++            return false;
++        }
++        if (posix_madvise((char *) addr + first, last - first, POSIX_MADV_WILLNEED)) {
++            LLAMA_LOG_DEBUG("posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n", strerror(errno));
++            return false;
++        }
++        return true;
++#else
++        GGML_UNUSED(first);
++        GGML_UNUSED(last);
++        return false;
++#endif
++    }
++
+     bool populate(size_t first, size_t last) {
+ #if defined(__linux__) && defined(MADV_POPULATE_READ)
+         if (!populate_enabled || !page_align(first, last)) {
+@@ -1012,6 +1045,7 @@ void * llama_mmap::addr() const { return pimpl->addr; }
+ 
+ bool llama_mmap::populate(size_t first, size_t last) { return pimpl->populate(first, last); }
+ bool llama_mmap::evict(size_t first, size_t last) { return pimpl->evict(first, last); }
++bool llama_mmap::prefetch(size_t first, size_t last) { return pimpl->prefetch(first, last); }
+ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+ 
+ #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index aac89ad84..84b120007 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -37,6 +37,9 @@ struct llama_file {
+     void write_raw(const void * ptr, size_t len) const;
+     void write_u32(uint32_t val) const;
+ 
++    // flush buffered writes and tell the kernel the file pages are no longer needed
++    void fadvise_dontneed() const;
++
+     size_t read_alignment() const;
+     const char * path() const;
+     bool has_direct_io() const;
+@@ -63,6 +66,9 @@ struct llama_mmap {
+     // drop the page cache for [first, last); false if the platform does not support it
+     bool evict(size_t first, size_t last);
+ 
++    // start asynchronous readahead for [first, last); false if the platform does not support it
++    bool prefetch(size_t first, size_t last);
++
+     void unmap_fragment(size_t first, size_t last);
+ 
+     static const bool SUPPORTED;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index a000d5079..ea57ce9ab 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1881,6 +1881,9 @@ bool llama_model_loader::load_all_data(
+         });
+     }
+ 
++    // sliding prefetch window per file for --load-readahead: madvise(WILLNEED) issues asynchronous reads
++    std::vector<size_t> readahead_end(mappings.size(), 0);
++
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
+@@ -1903,6 +1906,17 @@ bool llama_model_loader::load_all_data(
+ 
+         if (from_mapping) {
+             const auto & mapping = mappings.at(weight->idx);
++            if (load_readahead_bytes > 0 && !lazy.has(cur)) {
++                size_t first = weight->offs;
++                const size_t end = std::min(mapping->size(), weight->offs + n_size + load_readahead_bytes);
++                if (end > readahead_end[weight->idx]) {
++                    first = std::max(first, readahead_end[weight->idx]);
++                    if (first < end) {
++                        mapping->prefetch(first, end);
++                        readahead_end[weight->idx] = end;
++                    }
++                }
++            }
+             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+ 
+             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e8d887fb7..8a69129bc 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -83,6 +83,7 @@ struct llama_model_loader {
+     bool check_tensors;
+     bool no_alloc;
+     bool load_mtp;
++    size_t load_readahead_bytes = 0;
+ 
+     // handle TENSOR_READ_LAZY
+     // use case: keep PLE / engrams embd tensors on disk, read them on demand
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index dac589d1b..674c8f4d4 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2100,6 +2100,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         ggml_backend_dev_memory(cpu_dev, &free, &total);
+         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
+     }
++    ml.load_readahead_bytes = (size_t) params.load_readahead_mib * 1024 * 1024;
++    if (ml.load_readahead_bytes > 0) {
++        if (!ml.use_mmap) {
++            LLAMA_LOG_WARN("%s: --load-readahead requires mmap, ignoring\n", __func__);
++            ml.load_readahead_bytes = 0;
++        } else {
++            LLAMA_LOG_INFO("%s: load readahead enabled, window = %u MiB\n", __func__, params.load_readahead_mib);
++        }
++    }
+     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+@@ -3433,6 +3442,7 @@ llama_model_params llama_model_default_params() {
+         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+         /*.lazy_tensor                 =*/ nullptr,
+         /*.lazy_evict                  =*/ false,
++        /*.load_readahead_mib          =*/ 0,
+         /*.main_gpu                    =*/ 0,
+         /*.tensor_split                =*/ nullptr,
+         /*.progress_callback           =*/ nullptr,
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index e14f414f8..10c6ffbd3 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -1088,6 +1088,40 @@ static void test_server_queue_deferred_order(testing & t) {
+     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
+ }
+ 
++static void test_server_queue_drain(testing & t) {
++    server_queue queue;
++
++    int n_updates = 0;
++    std::vector<int> order;
++
++    queue.on_new_task([&](server_task && task, bool) {
++        order.push_back(task.id);
++        return true;
++    });
++    queue.on_drain_check([&]() {
++        return n_updates >= 2;
++    });
++    queue.on_update_slots([&]() {
++        n_updates++;
++        if (n_updates == 1) {
++            queue.request_drain(5000);
++        }
++    });
++
++    server_task task(SERVER_TASK_TYPE_COMPLETION);
++    task.id = 1;
++    queue.post(std::move(task));
++
++    queue.start_loop();
++
++    t.assert_true("in-flight work finished before drain completed", n_updates >= 2);
++    t.assert_true("posted task was processed once", order == std::vector<int>({ 1 }));
++    t.assert_true("drain state is visible", queue.is_draining());
++
++    // new tasks posted during the drain are still rejected by the main loop until terminate()
++    queue.terminate();
++}
++
+ //
+ // server_decision_escape_special_tokens
+ //
+@@ -1903,6 +1937,7 @@ int main(int argc, char ** argv) {
+     t.test("server_pipe",                     test_server_pipe);
+     t.test("server_response_terminate",       test_server_response_terminate);
+     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
++    t.test("server_queue_drain",              test_server_queue_drain);
+     t.test("decision_escape",                 test_decision_escape);
+     t.test("rerank_template",                 test_rerank_template);
+     t.test("decision_class_scores",           test_decision_class_scores);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a62afe663..ccbb91ec9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -422,6 +422,11 @@ struct server_slot {
+ 
+     server_prompt prompt;
+ 
++    // last prompt state written by --cache-disk-autosave, to avoid writing it again
++    server_tokens::prompt_hash autosave_hash{};
++    size_t autosave_n_tokens = 0;
++    bool   autosave_valid    = false;
++
+     // the slot waits for the task of another slot to process the start of the prompt, then copies it
+     int     id_slot_donor  = -1;
+     int     id_task_donor  = -1;
+@@ -468,7 +473,9 @@ struct server_slot {
+             return false;
+         }
+ 
+-        SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
++        SLT_INF(*this, "saved prompt to RAM cache, n_tokens = %d, state = %.3f MiB (draft %.3f MiB), checkpoints = %zu, %.2f ms\n",
++                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
++                prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0);
+ 
+         return true;
+     }
+@@ -1256,19 +1263,60 @@ private:
+ 
+     int64_t t_last_load_progress_ms = 0;
+ 
++    // saves idle slot states to the disk cache without waiting for shutdown
++    void autosave_prompt_cache() {
++        if (!params_base.cache_disk_autosave || !prompt_cache || !prompt_cache->disk) {
++            return;
++        }
++
++        for (const auto & slot : slots) {
++            if (slot.is_processing()) {
++                return; // never compete with an active request
++            }
++        }
++
++        for (auto & slot : slots) {
++            const size_t n_tokens = slot.prompt.tokens.size();
++            if (n_tokens == 0 || n_tokens < (size_t) params_base.cache_disk_min_tokens) {
++                continue;
++            }
++
++            const auto hash = slot.prompt.tokens.get_hash();
++            if (slot.autosave_valid && slot.autosave_n_tokens == n_tokens &&
++                memcmp(slot.autosave_hash.data(), hash.data(), hash.size()) == 0) {
++                continue;
++            }
++
++            const int64_t t_start = ggml_time_us();
++            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
++            slot.autosave_hash    = hash;
++            slot.autosave_n_tokens = n_tokens;
++            slot.autosave_valid   = true;
++            if (ok) {
++                SLT_INF(slot, "autosaved prompt to disk cache, n_tokens = %zu, %.2f ms\n",
++                        n_tokens, (ggml_time_us() - t_start) / 1000.0);
++            } else {
++                SLT_WRN(slot, "autosave to disk cache skipped, n_tokens = %zu\n", n_tokens);
++            }
++        }
++    }
++
+     // keeps the prompts for the next start, the idle slots included
+     void flush_prompt_cache() {
+         if (!prompt_cache || !prompt_cache->disk) {
+             return;
+         }
+ 
++        SRV_INF("flushing prompt cache to disk '%s'\n", params_base.cache_disk_path.c_str());
++
+         for (auto & slot : slots) {
+-            if (!slot.is_processing()) {
+-                const bool saved = slot.prompt_save(*prompt_cache);
+-                if (!saved && !slot.prompt.tokens.empty() && prompt_cache->disk) {
+-                    // stream large live states directly to disk without a host copy
+-                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+-                }
++            if (slot.prompt.tokens.empty()) {
++                continue;
++            }
++            const bool saved = slot.prompt_save(*prompt_cache);
++            if (!saved && prompt_cache->disk) {
++                // stream large live states directly to disk without a host copy
++                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+             }
+         }
+ 
+@@ -1879,10 +1927,33 @@ private:
+         queue_tasks.on_update_slots([this]() {
+             update_slots();
+         });
++        queue_tasks.on_drain_check([this]() {
++            for (const auto & slot : slots) {
++                if (slot.is_processing() && !slot.audio_wait) {
++                    return false;
++                }
++            }
++            return true;
++        });
++        queue_tasks.on_idle_tick([this]() {
++            autosave_prompt_cache();
++        });
+         queue_tasks.on_sleeping_state([this](bool sleeping) {
+             handle_sleeping_state(sleeping);
+         });
+ 
++        if (params_base.cache_io_rate_mib > 0) {
++            SRV_INF("background context checkpoint writes limited to %d MiB/s\n", params_base.cache_io_rate_mib);
++        }
++        if (params_base.cache_disk_autosave) {
++            if (!prompt_cache || !prompt_cache->disk) {
++                SRV_WRN("%s", "--cache-disk-autosave requires --cache-disk, disabling\n");
++                params_base.cache_disk_autosave = false;
++            } else {
++                SRV_INF("%s", "disk prompt cache autosave enabled for idle slots\n");
++            }
++        }
++
+         metrics.init();
+ 
+         if (params_base.cache_idle_slots) {
+@@ -2139,6 +2210,8 @@ private:
+                 if (slot.prompt_save(*prompt_cache)) {
+                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                     prompt_cache->update();
++                } else if (prompt_cache->disk) {
++                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+                 }
+ 
+                 if (params_base.kv_unified) {
+@@ -2155,7 +2228,10 @@ private:
+ 
+         const int64_t t_start = ggml_time_us();
+ 
+-        slot.prompt_save(*prompt_cache);
++        if (!slot.prompt_save(*prompt_cache) && prompt_cache->disk) {
++            // the state is too large for the RAM cache, stream it to disk so the new prompt can restore it
++            prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
++        }
+ 
+         const auto lora = get_task_lora(task);
+ 
+@@ -3050,6 +3126,7 @@ private:
+     }
+ 
+     void ckpt_evict_loop() {
++        int64_t t_next_ckpt_us = 0;
+         while (true) {
+             std::shared_ptr<common_prompt_checkpoint> ckpt;
+             {
+@@ -3066,20 +3143,46 @@ private:
+ 
+             const int64_t n_tokens = ckpt->get_n_tokens();
+             const size_t before   = ckpt->device_size();
+-            const int64_t t_start = ggml_time_us();
++            const size_t n_bytes  = ckpt->size();
+             const bool to_disk = !params_base.cache_ckpt_disk_path.empty();
++
++            // pace background writes between checkpoints, without holding any checkpoint lock while waiting
++            if (to_disk && params_base.cache_io_rate_mib > 0 && t_next_ckpt_us > 0) {
++                const int64_t now = ggml_time_us();
++                if (now < t_next_ckpt_us) {
++                    std::unique_lock<std::mutex> lock(ckpt_evict_mutex);
++                    ckpt_evict_cv.wait_for(lock, std::chrono::microseconds(t_next_ckpt_us - now),
++                        [this]() { return ckpt_evict_stop; });
++                    if (ckpt_evict_stop) {
++                        break;
++                    }
++                }
++            }
++
++            const int64_t t_start = ggml_time_us();
+             const bool ok = to_disk ? ckpt->spill_to_disk(params_base.cache_ckpt_disk_path) : ckpt->to_host();
+             const size_t after = ckpt->device_size();
+ 
++            if (to_disk && params_base.cache_io_rate_mib > 0) {
++                const int64_t duration_us = (int64_t) ((double) n_bytes * 1000000.0 /
++                        ((double) params_base.cache_io_rate_mib * 1024.0 * 1024.0));
++                t_next_ckpt_us = std::max(t_next_ckpt_us, t_start + duration_us);
++            }
++
+             {
+                 std::lock_guard<std::mutex> lock(ckpt_evict_mutex);
+                 ckpt_evict_pending.erase(ckpt.get());
+             }
+ 
+             if (ok) {
+-                SRV_INF("moved context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
+-                        to_disk ? "disk" : "host memory",
+-                        n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
++                if (to_disk) {
++                    SRV_INF("moved context checkpoint to disk (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms), directory = '%s'\n",
++                            n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0,
++                            params_base.cache_ckpt_disk_path.c_str());
++                } else {
++                    SRV_INF("moved context checkpoint to host memory (n_tokens = %" PRId64 ", %.3f MiB freed, %.2f ms)\n",
++                            n_tokens, (float) (before - after) / 1024 / 1024, (ggml_time_us() - t_start) / 1000.0);
++                }
+             } else {
+                 SRV_WRN("failed to move context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB still in device)\n",
+                         to_disk ? "disk" : "host memory", n_tokens, (float) after / 1024 / 1024);
+@@ -3637,6 +3740,17 @@ private:
+             return false;
+         }
+ 
++        if (queue_tasks.is_draining() &&
++            task.type != SERVER_TASK_TYPE_NEXT_RESPONSE &&
++            task.type != SERVER_TASK_TYPE_CANCEL &&
++            task.type != SERVER_TASK_TYPE_CONTROL &&
++            task.type != SERVER_TASK_TYPE_METRICS &&
++            task.type != SERVER_TASK_TYPE_SLOT_GET) {
++            SRV_WRN("rejecting new task during shutdown drain, id_task = %d\n", task.id);
++            send_error(task, "server is shutting down", ERROR_TYPE_UNAVAILABLE);
++            return true;
++        }
++
+         switch (task.type) {
+             case SERVER_TASK_TYPE_COMPLETION:
+             case SERVER_TASK_TYPE_INFILL:
+@@ -3908,6 +4022,9 @@ private:
+ 
+                     const int64_t t_end = ggml_time_us();
+                     const double t_save_ms = (t_end - t_start) / 1000.0;
++                    SLT_INF(*slot, "saved slot to '%s' (n_tokens = %zu, %.3f MiB, %.2f ms)\n",
++                            filepath.c_str(), slot->prompt.tokens.size(),
++                            (nwrite + nwrite_ckpt + nwrite_dft) / (1024.0 * 1024.0), t_save_ms);
+ 
+                     auto res = std::make_unique<server_task_result_slot_save_load>();
+                     res->id       = task.id;
+@@ -3977,6 +4094,9 @@ private:
+ 
+                     const int64_t t_end = ggml_time_us();
+                     const double t_restore_ms = (t_end - t_start) / 1000.0;
++                    SLT_INF(*slot, "restored slot from '%s' (n_tokens = %zu, %.3f MiB, %.2f ms)\n",
++                            filepath.c_str(), slot->prompt.tokens.size(),
++                            (nread + nread_ckpt + nread_dft) / (1024.0 * 1024.0), t_restore_ms);
+ 
+                     auto res = std::make_unique<server_task_result_slot_save_load>();
+                     res->id       = task.id;
+@@ -4221,6 +4341,7 @@ private:
+             if (all_idle) {
+                 SRV_TRC("%s", "all slots are idle\n");
+ 
++                autosave_prompt_cache();
+                 metrics_flush_idle();
+ 
+                 return; // skip further processing
+@@ -5984,6 +6105,10 @@ void server_context::terminate() {
+     impl->queue_results.terminate();
+ }
+ 
++void server_context::drain(int64_t timeout_ms) {
++    impl->queue_tasks.request_drain(timeout_ms);
++}
++
+ llama_context * server_context::get_llama_context() const {
+     return impl->ctx_tgt;
+ }
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 4bd8cf30a..4a550656b 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -76,9 +76,12 @@ struct server_context {
+     // this function will block main thread until termination
+     void start_loop();
+ 
+-    // terminate main loop (will unblock start_loop), readers waiting for a result get an error
++    // terminate main loop immediately (will unblock start_loop), readers waiting for a result get an error
+     void terminate();
+ 
++    // graceful shutdown: let in-flight requests finish for up to timeout_ms, then terminate
++    void drain(int64_t timeout_ms);
++
+     // get the underlaying llama_context, can return nullptr if sleeping
+     // not thread-safe, should only be used from the main thread
+     llama_context * get_llama_context() const;
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8ba9..cd81de8b2 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -136,6 +136,24 @@ void server_queue::terminate() {
+     condition_tasks.notify_all();
+ }
+ 
++void server_queue::request_drain(int64_t timeout_ms) {
++    std::unique_lock<std::mutex> lock(mutex_tasks);
++    if (!running || draining) {
++        return;
++    }
++    draining = true;
++    drain_wake = true;
++    drain_deadline_ms = ggml_time_ms() + std::max<int64_t>(timeout_ms, 0);
++    QUE_INF("shutdown drain requested (timeout = %.1f s, active tasks = %zu)\n",
++            timeout_ms / 1000.0, queue_tasks.size());
++    condition_tasks.notify_all();
++}
++
++bool server_queue::is_draining() {
++    std::unique_lock<std::mutex> lock(mutex_tasks);
++    return draining;
++}
++
+ bool server_queue::process_new_tasks(bool is_yielding) {
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+@@ -289,7 +307,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+     constexpr auto max_wait_time = std::chrono::seconds(1);
+     auto should_sleep = [&]() -> bool {
+         // caller must hold mutex_tasks
+-        if (idle_sleep_ms < 0 || n_inflight > 0) {
++        if (idle_sleep_ms < 0 || n_inflight > 0 || draining) {
+             return false;
+         }
+         int64_t now = ggml_time_ms();
+@@ -316,6 +334,35 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+             time_last_task = std::min(now, time_last_task + (now - t_update_slots));
+         }
+ 
++        // complete or time out a graceful shutdown drain
++        {
++            bool drain_done = false;
++            bool drain_timeout = false;
++            bool drain_req = false;
++            {
++                std::unique_lock<std::mutex> lock(mutex_tasks);
++                drain_req = draining;
++                if (drain_req) {
++                    drain_timeout = ggml_time_ms() >= drain_deadline_ms;
++                }
++            }
++            if (!drain_timeout && drain_req) {
++                drain_done = !callback_drain_ready || callback_drain_ready();
++            }
++            if (drain_done) {
++                QUE_INF("%s", "shutdown drain complete, all requests finished\n");
++                std::unique_lock<std::mutex> lock(mutex_tasks);
++                running = false;
++                break;
++            }
++            if (drain_timeout) {
++                QUE_WRN("%s", "shutdown drain timeout reached, cancelling active requests\n");
++                std::unique_lock<std::mutex> lock(mutex_tasks);
++                running = false;
++                break;
++            }
++        }
++
+         QUE_DBG("%s", "waiting for new tasks\n");
+         while (true) {
+             std::unique_lock<std::mutex> lock(mutex_tasks);
+@@ -334,7 +381,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+                 req_stop_sleeping = false;
+                 // wait until we are requested to exit sleeping state
+                 condition_tasks.wait(lock, [&]{
+-                    return (!running || req_stop_sleeping);
++                    return (!running || req_stop_sleeping || draining);
+                 });
+                 if (!running) { // may changed during sleep
+                     break; // terminate
+@@ -352,11 +399,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+             } else {
+                 // wait for new tasks or timeout for checking sleeping condition
+                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+-                    return (!queue_tasks.empty() || !running);
++                    return (!queue_tasks.empty() || !running || drain_wake);
+                 });
+                 if (res) {
++                    drain_wake = false;
+                     break; // new task arrived or terminate
+                 }
++                const bool drain_now = draining;
++                if (callback_idle_tick) {
++                    lock.unlock();
++                    callback_idle_tick();
++                }
++                if (drain_now) {
++                    break; // re-check drain completion and the deadline
++                }
+                 // otherwise, loop again to check sleeping condition
+             }
+         }
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 2e3f628b9..b450eccdc 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -18,6 +18,9 @@ private:
+     bool running  = true; // set to false by terminate(), also before start_loop()
+     bool sleeping = false;
+     bool req_stop_sleeping = false;
++    bool draining = false; // graceful shutdown requested, finish in-flight requests until deadline
++    bool drain_wake = false;
++    int64_t drain_deadline_ms = 0;
+     int64_t time_last_task = 0;
+     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
+ 
+@@ -45,6 +48,8 @@ private:
+     // callback functions
+     std::function<bool(server_task &&, bool)> callback_new_task;
+     std::function<void(void)>                 callback_update_slots;
++    std::function<bool(void)>                 callback_drain_ready;
++    std::function<void(void)>                 callback_idle_tick;
+     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+ 
+ public:
+@@ -83,6 +88,12 @@ public:
+     // end the start_loop routine
+     void terminate();
+ 
++    // finish in-flight requests, reject new ones, and end the loop when idle or after timeout_ms
++    void request_drain(int64_t timeout_ms);
++
++    // true once shutdown drain is in progress
++    bool is_draining();
++
+     /**
+      * Main loop consists of these steps:
+      * - Wait until a new task arrives
+@@ -133,6 +144,16 @@ public:
+         callback_update_slots = std::move(callback);
+     }
+ 
++    // return true when in-flight requests are finished and the drain can complete
++    void on_drain_check(std::function<bool(void)> callback) {
++        callback_drain_ready = std::move(callback);
++    }
++
++    // called from the main loop about once per second when no task is queued
++    void on_idle_tick(std::function<void(void)> callback) {
++        callback_idle_tick = std::move(callback);
++    }
++
+     // Register callback for sleeping state change; multiple callbacks are allowed
+     // for example: register order cb0, cb1, cb2
+     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 6cdf365f3..154e545e1 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -139,6 +139,13 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
+     out.write((const char *) data, size);
+ }
+ 
++static double mib_per_second(size_t bytes, int64_t t_us) {
++    if (t_us <= 0) {
++        return 0.0;
++    }
++    return (double) bytes / (1024.0 * 1024.0) / ((double) t_us / 1000000.0);
++}
++
+ // reads the header and the tokens, the stream is left at the start of the state
+ static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, bool has_mtmd, server_prompt_cache_disk_entry & entry) {
+     server_cache_disk_header header;
+@@ -200,6 +207,14 @@ void server_prompt_cache_disk::refresh() {
+ 
+         // a file is written under the lock, so this one was left by a server that was killed
+         if (std::regex_match(name, re_file_name_tmp)) {
++            const auto size_file = file.file_size(ec);
++            if (!ec) {
++                SRV_INF("removing stale temporary disk cache file '%s' (%.3f MiB)\n",
++                        file.path().string().c_str(), size_file / (1024.0 * 1024.0));
++            } else {
++                SRV_INF("removing stale temporary disk cache file '%s'\n", file.path().string().c_str());
++                ec.clear();
++            }
+             fs::remove(file.path(), ec);
+             continue;
+         }
+@@ -271,8 +286,15 @@ server_prompt_cache_disk_stats server_prompt_cache_disk::get_stats() const {
+ }
+ 
+ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(entry_list::iterator it) {
++    const fs::path path = dir / it->name;
++    const size_t size_file = it->size;
+     std::error_code ec;
+-    fs::remove(dir / it->name, ec);
++    const bool removed = fs::remove(path, ec);
++    if (ec) {
++        SRV_WRN("failed to remove disk cache file '%s': %s\n", path.string().c_str(), ec.message().c_str());
++    } else if (removed) {
++        SRV_INF("removed disk cache file '%s' (%.3f MiB)\n", path.string().c_str(), size_file / (1024.0 * 1024.0));
++    }
+ 
+     return entries.erase(it);
+ }
+@@ -372,7 +394,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+ 
+     for (auto it = entries.begin(); it != entries.end(); ++it) {
+         if (it->name == name) {
+-            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
++            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
+             touch(it);
+             return true;
+         }
+@@ -383,6 +405,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+     const fs::path path     = dir / name;
+     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
+ 
++    SRV_INF("writing prompt to disk, '%s' (n_tokens = %zu, %.3f MiB: target %.3f, draft %.3f, checkpoints %.3f, %zu checkpoint(s))\n",
++            path_tmp.string().c_str(), tokens.size(), size_file / (1024.0 * 1024.0),
++            header.size_main / (1024.0 * 1024.0), header.size_drft / (1024.0 * 1024.0),
++            header.size_checkpoints / (1024.0 * 1024.0), checkpoints.size());
++
+     std::error_code ec;
+     {
+         std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
+@@ -465,11 +492,14 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+     entries.push_back(std::move(entry));
+     dir_mtime = fs::last_write_time(dir, ec);
+ 
++    const int64_t t_elapsed = ggml_time_us() - t_start;
+     stats.n_saves++;
+     stats.size_saved += size_file;
+-    stats.t_save     += ggml_time_us() - t_start;
++    stats.t_save     += t_elapsed;
+ 
+-    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
++    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s' (%.2f ms, %.1f MiB/s, %zu checkpoint(s))\n",
++            tokens.size(), size_file / (1024.0 * 1024.0), path.string().c_str(),
++            t_elapsed / 1000.0, mib_per_second(size_file, t_elapsed), checkpoints.size());
+ 
+     return true;
+ }
+@@ -585,7 +615,7 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
+ 
+     for (auto it = entries.begin(); it != entries.end(); ++it) {
+         if (it->name == name) {
+-            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
++            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
+             touch(it);
+             return true;
+         }
+@@ -596,6 +626,11 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
+     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
+     std::error_code ec;
+ 
++    SRV_INF("streaming prompt to disk, '%s' (n_tokens = %zu, %.3f MiB: target %.3f, draft %.3f, checkpoints %.3f, %zu checkpoint(s))\n",
++            path_tmp.string().c_str(), tokens.size(), size_file / (1024.0 * 1024.0),
++            header.size_main / (1024.0 * 1024.0), header.size_drft / (1024.0 * 1024.0),
++            header.size_checkpoints / (1024.0 * 1024.0), checkpoints.size());
++
+     {
+         std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
+         if (!out) {
+@@ -642,11 +677,13 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
+ 
+             write_bytes(out, &ckpt_header, sizeof(ckpt_header));
+             if (ckpt_header.size_tgt > 0 && !ckpt->write_tgt(out)) {
++                SRV_ERR("failed to write target checkpoint payload to '%s'\n", path_tmp.string().c_str());
+                 out.close();
+                 fs::remove(path_tmp, ec);
+                 return false;
+             }
+             if (ckpt_header.size_dft > 0 && !ckpt->write_dft(out)) {
++                SRV_ERR("failed to write draft checkpoint payload to '%s'\n", path_tmp.string().c_str());
+                 out.close();
+                 fs::remove(path_tmp, ec);
+                 return false;
+@@ -696,10 +733,13 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
+ 
+     entries.push_back(std::move(entry));
+     dir_mtime = fs::last_write_time(dir, ec);
++    const int64_t t_elapsed = ggml_time_us() - t_start;
+     stats.n_saves++;
+     stats.size_saved += size_file;
+-    stats.t_save     += ggml_time_us() - t_start;
+-    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s'\n", tokens.size(), size_file / (1024.0 * 1024.0), name.c_str());
++    stats.t_save     += t_elapsed;
++    SRV_INF("saved prompt with %zu tokens to disk, %.3f MiB, '%s' (%.2f ms, %.1f MiB/s, %zu checkpoint(s))\n",
++            tokens.size(), size_file / (1024.0 * 1024.0), path.string().c_str(),
++            t_elapsed / 1000.0, mib_per_second(size_file, t_elapsed), checkpoints.size());
+     return true;
+ }
+ 
+@@ -729,9 +769,10 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
+     }
+ 
+     const int64_t t_start = ggml_time_us();
++    const std::string path = (dir / it->name).string();
+     server_prompt prompt_new;
+     try {
+-        std::ifstream in(dir / it->name, std::ios::binary);
++        std::ifstream in(path, std::ios::binary);
+         if (!in) {
+             return false;
+         }
+@@ -753,6 +794,11 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
+         }
+         found = true;
+ 
++        SRV_INF("loading prompt from disk, '%s' (n_tokens = %llu, %.3f MiB: target %.3f, draft %.3f, checkpoints %.3f, %llu checkpoint(s))\n",
++                path.c_str(), (unsigned long long) header.n_tokens, it->size / (1024.0 * 1024.0),
++                header.size_main / (1024.0 * 1024.0), header.size_drft / (1024.0 * 1024.0),
++                header.size_checkpoints / (1024.0 * 1024.0), (unsigned long long) header.n_checkpoints);
++
+         const uint64_t offset_main = sizeof(header) + header.size_tokens;
+         const uint64_t offset_drft = offset_main + header.size_main;
+         const uint64_t offset_ckpt = offset_drft + header.size_drft;
+@@ -794,6 +840,7 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
+                 }
+                 left -= n;
+             }
++            SRV_INF("copied checkpoint payload to '%s' (%.3f MiB)\n", out->path.c_str(), size / (1024.0 * 1024.0));
+             return true;
+         };
+ 
+@@ -823,10 +870,10 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
+             throw std::runtime_error("invalid checkpoint size");
+         }
+ 
+-        if (header.size_main == 0 || llama_state_seq_set_data_file(ctx_tgt, (dir / it->name).string().c_str(), offset_main, header.size_main, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != header.size_main) {
++        if (header.size_main == 0 || llama_state_seq_set_data_file(ctx_tgt, path.c_str(), offset_main, header.size_main, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != header.size_main) {
+             throw std::runtime_error("failed to restore the target state");
+         }
+-        if (has_drft && llama_state_seq_set_data_file(ctx_dft, (dir / it->name).string().c_str(), offset_drft, header.size_drft, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != header.size_drft) {
++        if (has_drft && llama_state_seq_set_data_file(ctx_dft, path.c_str(), offset_drft, header.size_drft, id_seq, LLAMA_STATE_SEQ_FLAGS_NONE) != header.size_drft) {
+             throw std::runtime_error("failed to restore the draft state");
+         }
+ 
+@@ -850,11 +897,14 @@ bool server_prompt_cache_disk::load_into_context(const server_tokens & tokens, s
+     prompt_new.lora = lora;
+     prompt_out = std::move(prompt_new);
+ 
++    const int64_t t_elapsed = ggml_time_us() - t_start;
+     stats.n_loads++;
+     stats.size_loaded += it->size;
+-    stats.t_load      += ggml_time_us() - t_start;
++    stats.t_load      += t_elapsed;
+     touch(it);
+-    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), it->name.c_str());
++    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s' (%.2f ms, %.1f MiB/s, %zu checkpoint(s))\n",
++            it->tokens.size(), it->size / (1024.0 * 1024.0), path.c_str(),
++            t_elapsed / 1000.0, mib_per_second(it->size, t_elapsed), prompt_out.checkpoints.size());
+     return true;
+ }
+ 
+@@ -868,14 +918,17 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+     }
+ 
+     const int64_t t_start = ggml_time_us();
++    const std::string path = (dir / it->name).string();
++    uint64_t n_ckpt = 0;
+ 
+     try {
+-        std::ifstream in(dir / it->name, std::ios::binary);
++        std::ifstream in(path, std::ios::binary);
+ 
+         server_prompt_cache_disk_entry cur;
+         cur.name = it->name;
+         cur.size = it->size;
+         const auto header = read_header(in, compat, has_mtmd, cur);
++        n_ckpt = header.n_checkpoints;
+ 
+         const uint64_t state_size = header.size_main + header.size_drft + header.size_checkpoints;
+         if (limit_size > 0 && state_size > limit_size) {
+@@ -890,6 +943,11 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+             return false;
+         }
+ 
++        SRV_INF("reading prompt from disk into RAM cache, '%s' (n_tokens = %zu, %.3f MiB: target %.3f, draft %.3f, checkpoints %.3f, %llu checkpoint(s))\n",
++                path.c_str(), it->tokens.size(), it->size / (1024.0 * 1024.0),
++                header.size_main / (1024.0 * 1024.0), header.size_drft / (1024.0 * 1024.0),
++                header.size_checkpoints / (1024.0 * 1024.0), (unsigned long long) header.n_checkpoints);
++
+         res.prompt.tokens = std::move(cur.tokens);
+ 
+         res.data.main.resize(header.size_main);
+@@ -934,11 +992,14 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+         return false;
+     }
+ 
+-    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s'\n", it->tokens.size(), it->size / (1024.0 * 1024.0), it->name.c_str());
++    const int64_t t_elapsed = ggml_time_us() - t_start;
++    SRV_INF("loaded prompt with %zu tokens from disk, %.3f MiB, '%s' (%.2f ms, %.1f MiB/s, %llu checkpoint(s))\n",
++            it->tokens.size(), it->size / (1024.0 * 1024.0), path.c_str(),
++            t_elapsed / 1000.0, mib_per_second(it->size, t_elapsed), (unsigned long long) n_ckpt);
+ 
+     stats.n_loads++;
+     stats.size_loaded += it->size;
+-    stats.t_load      += ggml_time_us() - t_start;
++    stats.t_load      += t_elapsed;
+ 
+     touch(it);
+ 
+@@ -1029,15 +1090,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
++            SRV_INF(" - prompt is already in the RAM cache, skipping (n_tokens = %zu)\n", prompt.tokens.size());
+             return nullptr;
+         }
+     }
+ 
+-    // calculate checkpoints size to see if it will fit with the prompt
++    // device and disk checkpoint payloads have their own budgets; only host memory counts towards the RAM cache
+     size_t checkpoints_size = 0;
+     for (const auto & ckpt : prompt.checkpoints) {
+-        checkpoints_size += ckpt->size();
++        checkpoints_size += ckpt->host_size();
+     }
+ 
+     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+@@ -1201,7 +1262,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+             }
+             prompt = std::move(prompt_disk);
+-            SRV_TRC("slot %d: prompt cache restore from disk took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
++            SRV_INF("slot %d: prompt cache hit on disk, n_tokens = %zu, checkpoints = %zu, restore took %.2f ms\n",
++                    id_slot, prompt.tokens.size(), prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0);
+             return true;
+         }
+     }
+@@ -1211,6 +1273,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ 
+     if (it_best != states.end()) {
+         const int64_t t_start = ggml_time_us();
++        const size_t n_tokens = it_best->prompt.tokens.size();
++        const size_t state_size = it_best->size();
++        const size_t n_ckpt = it_best->prompt.checkpoints.size();
+ 
+         const bool has_draft_state = !it_best->data.drft.empty();
+         if (has_draft_state != (ctx_dft != nullptr)) {
+@@ -1256,7 +1321,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+ 
+         states.erase(it_best);
+ 
+-        SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
++        SRV_INF("slot %d: prompt cache hit on RAM, n_tokens = %zu, state = %.3f MiB, checkpoints = %zu, restore took %.2f ms\n",
++                id_slot, n_tokens, state_size / (1024.0 * 1024.0), n_ckpt, (ggml_time_us() - t_start) / 1000.0);
+     }
+ 
+     return true;
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 90b6b9b64..0fe83c4c4 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -84,8 +84,9 @@ struct server_prompt_cache_state {
+     size_t size() const {
+         size_t res = data.size();
+ 
++        // device and disk payloads are accounted for separately; only host memory counts here
+         for (const auto & ckpt : prompt.checkpoints) {
+-            res += ckpt->size();
++            res += ckpt->host_size();
+         }
+ 
+         return res;
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 0a0c5ce4a..aafa1a614 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -823,8 +823,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
+     shutdown_handler = [&](int) {
+         sse_stopping.store(true);
+         mcp_mgr.shutdown();
+-        // this will unblock start_loop()
+-        ctx_server.terminate();
++        if (params.shutdown_drain_sec > 0 && ctx_http.is_ready.load()) {
++            // let in-flight requests finish and save their state, start_loop() returns when idle or timed out
++            SRV_INF("shutdown requested, draining in-flight requests for up to %d s\n", params.shutdown_drain_sec);
++            ctx_server.drain((int64_t) params.shutdown_drain_sec * 1000);
++        } else {
++            // this will unblock start_loop()
++            ctx_server.terminate();
++        }
+     };
+ 
+     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
+
 -- 
 2.56.1
-

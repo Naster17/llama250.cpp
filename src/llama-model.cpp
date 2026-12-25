@@ -2807,39 +2807,52 @@ bool llama_model::evict_rows(const ggml_tensor * t, const int32_t * rows, size_t
         return false;
     }
 
-    std::vector<std::pair<size_t, size_t>> ranges;
-    ranges.reserve(n_rows);
-    for (size_t i = 0; i < n_rows; ++i) {
-        const int32_t row = rows[i];
-        if (row < 0 || row >= t->ne[1]) {
-            continue;
+    bool ok = false;
+    if (n_rows == 1) {
+        const int32_t row = rows[0];
+        if (row >= 0 && row < t->ne[1]) {
+            const size_t beg = data_off + (size_t) row * t->nb[1];
+            ok = pimpl->mappings[map_idx]->evict(beg, beg + row_bytes);
         }
-        const size_t beg = data_off + (size_t) row * t->nb[1];
-        ranges.emplace_back(beg, beg + row_bytes);
+    } else {
+        std::vector<std::pair<size_t, size_t>> ranges;
+        ranges.reserve(n_rows);
+        for (size_t i = 0; i < n_rows; ++i) {
+            const int32_t row = rows[i];
+            if (row < 0 || row >= t->ne[1]) {
+                continue;
+            }
+            const size_t beg = data_off + (size_t) row * t->nb[1];
+            ranges.emplace_back(beg, beg + row_bytes);
+        }
+        if (ranges.empty()) {
+            return false;
+        }
+
+        std::sort(ranges.begin(), ranges.end());
+        size_t beg = ranges[0].first;
+        size_t end = ranges[0].second;
+        for (size_t i = 1; i < ranges.size(); ++i) {
+            if (ranges[i].first <= end) {
+                end = std::max(end, ranges[i].second);
+            } else {
+                ok |= pimpl->mappings[map_idx]->evict(beg, end);
+                beg = ranges[i].first;
+                end = ranges[i].second;
+            }
+        }
+        ok |= pimpl->mappings[map_idx]->evict(beg, end);
     }
-    if (ranges.empty()) {
+    if (!ok) {
         return false;
     }
-
-    std::sort(ranges.begin(), ranges.end());
-    bool ok = false;
-    size_t beg = ranges[0].first;
-    size_t end = ranges[0].second;
-    for (size_t i = 1; i < ranges.size(); ++i) {
-        if (ranges[i].first <= end) {
-            end = std::max(end, ranges[i].second);
-        } else {
-            ok |= pimpl->mappings[map_idx]->evict(beg, end);
-            beg = ranges[i].first;
-            end = ranges[i].second;
-        }
-    }
-    ok |= pimpl->mappings[map_idx]->evict(beg, end);
-    if (ok && !pimpl->lazy_evict_logged) {
+    if (!pimpl->lazy_evict_logged) {
         pimpl->lazy_evict_logged = true;
         LLAMA_LOG_INFO("%s: lazy eviction enabled for %s\n", __func__, ggml_get_name(t));
     }
-    LLAMA_LOG_DEBUG("%s: evicted %zu rows of %s\n", __func__, n_rows, ggml_get_name(t));
+    if (n_rows > 1) {
+        LLAMA_LOG_DEBUG("%s: evicted %zu rows of %s\n", __func__, n_rows, ggml_get_name(t));
+    }
     return ok;
 }
 

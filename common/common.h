@@ -1421,9 +1421,21 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+struct common_checkpoint_file_ref {
+    std::string path;
+    ~common_checkpoint_file_ref();
+};
+
 struct common_checkpoint_disk_file {
     std::string path;
+    size_t offset = 0;
     size_t size = 0;
+
+    // optional shared owner for a cache file pinned by a hard link
+    std::shared_ptr<common_checkpoint_file_ref> owner;
+
+    const std::string & resolved_path() const { return owner ? owner->path : path; }
+
     ~common_checkpoint_disk_file();
 };
 
@@ -1481,9 +1493,9 @@ struct common_prompt_checkpoint {
     // freeing the device buffers; returns false if a payload could not be written
     bool spill_to_disk(const std::string & directory);
 
-    // append the host-layout target/draft payload to a stream
-    bool write_tgt(std::ostream & os) const;
-    bool write_dft(std::ostream & os) const;
+    // write the host-layout target/draft payload at offset in an existing file
+    bool write_tgt_file(const std::string & path, size_t offset) const;
+    bool write_dft_file(const std::string & path, size_t offset) const;
 
     void update_pos(
             int64_t n_tokens,

@@ -2996,8 +2996,20 @@ static std::shared_ptr<void> common_prompt_checkpoint_make_device_state(void * d
 
 static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
 
-common_checkpoint_disk_file::~common_checkpoint_disk_file() {
+common_checkpoint_file_ref::~common_checkpoint_file_ref() {
     if (!path.empty()) {
+        std::error_code ec;
+        const bool removed = std::filesystem::remove(path, ec);
+        if (ec) {
+            COM_WRN("failed to remove checkpoint link '%s': %s\n", path.c_str(), ec.message().c_str());
+        } else if (removed) {
+            COM_INF("removed checkpoint link '%s'\n", path.c_str());
+        }
+    }
+}
+
+common_checkpoint_disk_file::~common_checkpoint_disk_file() {
+    if (!owner && !path.empty()) {
         std::error_code ec;
         const bool removed = std::filesystem::remove(path, ec);
         if (ec) {
@@ -3019,24 +3031,71 @@ static std::string common_prompt_checkpoint_disk_path(const std::string & direct
     return (std::filesystem::path(directory) / ("ckpt-" + std::to_string(pid) + "-" + std::to_string(id) + suffix)).string();
 }
 
-static bool common_prompt_checkpoint_copy_file_to_stream(const std::string & path, std::ostream & os) {
-    std::ifstream in(path, std::ios::binary);
+static bool common_prompt_checkpoint_write_file_at(const std::string & path, size_t offset, const void * data, size_t size) {
+    if (size == 0) {
+        return true;
+    }
+    std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!out) {
+        return false;
+    }
+    out.seekp((std::streamoff) offset, std::ios::beg);
+    if (!out) {
+        return false;
+    }
+    static constexpr size_t chunk_size = 4 * 1024 * 1024;
+    const auto * src = (const char *) data;
+    size_t done = 0;
+    while (done < size) {
+        const size_t n = std::min(chunk_size, size - done);
+        out.write(src + done, (std::streamsize) n);
+        if (!out) {
+            return false;
+        }
+        done += n;
+    }
+    out.flush();
+    return (bool) out;
+}
+
+static bool common_prompt_checkpoint_copy_file_to_file(const std::string & src_path, size_t src_offset,
+                                                      const std::string & dst_path, size_t dst_offset, size_t size) {
+    if (size == 0) {
+        return true;
+    }
+    std::ifstream in(src_path, std::ios::binary);
     if (!in) {
         return false;
     }
-    static constexpr size_t buf_size = 1024 * 1024;
-    std::vector<char> buf(buf_size);
-    while (in) {
-        in.read(buf.data(), buf.size());
-        const std::streamsize n = in.gcount();
-        if (n > 0) {
-            os.write(buf.data(), n);
-            if (!os) {
-                return false;
-            }
-        }
+    in.seekg((std::streamoff) src_offset, std::ios::beg);
+    if (!in) {
+        return false;
     }
-    return in.eof();
+    std::fstream out(dst_path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!out) {
+        return false;
+    }
+    out.seekp((std::streamoff) dst_offset, std::ios::beg);
+    if (!out) {
+        return false;
+    }
+    static constexpr size_t buf_size = 1024 * 1024;
+    std::vector<char> buf(std::min<size_t>(buf_size, size));
+    size_t done = 0;
+    while (done < size) {
+        const size_t n = std::min(buf.size(), size - done);
+        in.read(buf.data(), (std::streamsize) n);
+        if (in.gcount() != (std::streamsize) n) {
+            return false;
+        }
+        out.write(buf.data(), (std::streamsize) n);
+        if (!out) {
+            return false;
+        }
+        done += n;
+    }
+    out.flush();
+    return (bool) out;
 }
 
 static void common_prompt_checkpoint_mark_device(uint64_t & device_order) {
@@ -3285,134 +3344,88 @@ bool common_prompt_checkpoint::spill_to_disk(const std::string & directory) {
     return true;
 }
 
-bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
+static bool common_prompt_checkpoint_write_payload(const std::string & path, size_t offset,
+                                                  const std::shared_ptr<void> & dev,
+                                                  const std::shared_ptr<common_checkpoint_disk_file> & disk,
+                                                  const common_state_data & meta,
+                                                  size_t size) {
+    if (dev) {
+        const int64_t t_start = ggml_time_us();
+        const size_t n = llama_state_seq_device_to_file(dev.get(), meta.data(), meta.size(), path.c_str(), offset);
+        if (n != size) {
+            COM_WRN("failed to write checkpoint snapshot to '%s' (offset = %zu, %.3f MiB)\n",
+                    path.c_str(), offset, size / (1024.0 * 1024.0));
+            return false;
+        }
+        COM_INF("wrote checkpoint snapshot to '%s' (offset = %zu, %.3f MiB, %.2f ms)\n",
+                path.c_str(), offset, size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        return true;
+    }
+    if (disk) {
+        const int64_t t_start = ggml_time_us();
+        const bool ok = common_prompt_checkpoint_copy_file_to_file(
+                disk->resolved_path(), disk->offset, path, offset, size);
+        if (!ok) {
+            COM_WRN("failed to copy checkpoint snapshot '%s' to '%s' (offset = %zu, %.3f MiB)\n",
+                    disk->resolved_path().c_str(), path.c_str(), offset, size / (1024.0 * 1024.0));
+        } else {
+            COM_INF("copied checkpoint snapshot '%s' to '%s' (offset = %zu, %.3f MiB, %.2f ms)\n",
+                    disk->resolved_path().c_str(), path.c_str(), offset,
+                    size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        }
+        return ok;
+    }
+    return true;
+}
+
+bool common_prompt_checkpoint::write_tgt_file(const std::string & path, size_t offset) const {
     std::shared_ptr<void> dev;
     std::shared_ptr<common_checkpoint_disk_file> disk;
     common_state_data meta;
+    size_t size = 0;
     {
         std::lock_guard<std::mutex> lock(*state_mutex);
         if (data_tgt_dev) {
             dev = data_tgt_dev;
             meta = data_tgt;
+            size = data_tgt_dev_size;
         } else if (data_tgt_disk) {
             disk = data_tgt_disk;
+            size = disk->size;
         } else {
-            if (!data_tgt.empty()) {
-                os.write((const char *) data_tgt.data(), data_tgt.size());
-                return (bool) os;
-            }
-            return true;
+            return data_tgt.empty() || common_prompt_checkpoint_write_file_at(path, offset, data_tgt.data(), data_tgt.size());
         }
     }
-    if (disk) {
-        const int64_t t_start = ggml_time_us();
-        const bool ok = common_prompt_checkpoint_copy_file_to_stream(disk->path, os);
-        if (!ok) {
-            COM_WRN("failed to copy checkpoint snapshot '%s' to stream\n", disk->path.c_str());
-        } else {
-            COM_INF("copied checkpoint snapshot '%s' to stream (%.3f MiB, %.2f ms)\n",
-                    disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
-        }
-        return ok;
-    }
-
-    // device snapshot: materialize to a temporary file in small slices, then append it
-    static std::atomic<uint64_t> temp_id{1};
-    std::error_code ec;
-    const auto tmp = std::filesystem::temp_directory_path(ec) /
-        ("llama-ckpt-" + std::to_string(temp_id.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
-    struct temp_remover {
-        std::string path;
-        ~temp_remover() {
-            std::error_code ec_rm;
-            std::filesystem::remove(path, ec_rm);
-        }
-    } guard{ tmp.string() };
-    size_t size = 0;
-    {
-        std::lock_guard<std::mutex> lock(*state_mutex);
-        size = data_tgt_dev_size;
-    }
-    const int64_t t_start = ggml_time_us();
-    size_t n = 0;
-    {
+    if (dev) {
         std::lock_guard<std::mutex> lock(*device_mutex);
-        n = llama_state_seq_device_to_file(dev.get(), meta.data(), meta.size(), tmp.string().c_str(), 0);
+        return common_prompt_checkpoint_write_payload(path, offset, dev, disk, meta, size);
     }
-    if (n != size) {
-        COM_WRN("failed to write checkpoint snapshot to temporary file '%s' (%.3f MiB)\n", tmp.string().c_str(), size / (1024.0 * 1024.0));
-        return false;
-    }
-    const bool ok = common_prompt_checkpoint_copy_file_to_stream(tmp.string(), os);
-    if (ok) {
-        COM_INF("streamed checkpoint snapshot via temporary file '%s' (%.3f MiB, %.2f ms)\n",
-                tmp.string().c_str(), size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
-    }
-    return ok;
+    return common_prompt_checkpoint_write_payload(path, offset, dev, disk, meta, size);
 }
 
-bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
+bool common_prompt_checkpoint::write_dft_file(const std::string & path, size_t offset) const {
     std::shared_ptr<void> dev;
     std::shared_ptr<common_checkpoint_disk_file> disk;
     common_state_data meta;
+    size_t size = 0;
     {
         std::lock_guard<std::mutex> lock(*state_mutex);
         if (data_dft_dev) {
             dev = data_dft_dev;
             meta = data_dft;
+            size = data_dft_dev_size;
         } else if (data_dft_disk) {
             disk = data_dft_disk;
+            size = disk->size;
         } else {
-            if (!data_dft.empty()) {
-                os.write((const char *) data_dft.data(), data_dft.size());
-                return (bool) os;
-            }
-            return true;
+            return data_dft.empty() || common_prompt_checkpoint_write_file_at(path, offset, data_dft.data(), data_dft.size());
         }
     }
-    if (disk) {
-        const int64_t t_start = ggml_time_us();
-        const bool ok = common_prompt_checkpoint_copy_file_to_stream(disk->path, os);
-        if (!ok) {
-            COM_WRN("failed to copy checkpoint snapshot '%s' to stream\n", disk->path.c_str());
-        } else {
-            COM_INF("copied checkpoint snapshot '%s' to stream (%.3f MiB, %.2f ms)\n",
-                    disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
-        }
-        return ok;
-    }
-    static std::atomic<uint64_t> temp_id{1};
-    std::error_code ec;
-    const auto tmp = std::filesystem::temp_directory_path(ec) /
-        ("llama-ckpt-dft-" + std::to_string(temp_id.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
-    struct temp_remover {
-        std::string path;
-        ~temp_remover() {
-            std::error_code ec_rm;
-            std::filesystem::remove(path, ec_rm);
-        }
-    } guard{ tmp.string() };
-    size_t size = 0;
-    {
-        std::lock_guard<std::mutex> lock(*state_mutex);
-        size = data_dft_dev_size;
-    }
-    const int64_t t_start = ggml_time_us();
-    size_t n = 0;
-    {
+    if (dev) {
         std::lock_guard<std::mutex> lock(*device_mutex);
-        n = llama_state_seq_device_to_file(dev.get(), meta.data(), meta.size(), tmp.string().c_str(), 0);
+        return common_prompt_checkpoint_write_payload(path, offset, dev, disk, meta, size);
     }
-    if (n != size) {
-        COM_WRN("failed to write checkpoint snapshot to temporary file '%s' (%.3f MiB)\n", tmp.string().c_str(), size / (1024.0 * 1024.0));
-        return false;
-    }
-    const bool ok = common_prompt_checkpoint_copy_file_to_stream(tmp.string(), os);
-    if (ok) {
-        COM_INF("streamed checkpoint snapshot via temporary file '%s' (%.3f MiB, %.2f ms)\n",
-                tmp.string().c_str(), size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
-    }
-    return ok;
+    return common_prompt_checkpoint_write_payload(path, offset, dev, disk, meta, size);
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -3578,13 +3591,14 @@ bool common_prompt_checkpoint::load_tgt(
     }
     if (disk) {
         const int64_t t_start = ggml_time_us();
-        const size_t n = llama_state_seq_set_data_file(ctx, disk->path.c_str(), 0, disk->size, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+        const size_t n = llama_state_seq_set_data_file(ctx, disk->resolved_path().c_str(), disk->offset, disk->size, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
         if (n != disk->size) {
-            COM_WRN("failed to load checkpoint snapshot from '%s' (%.3f MiB)\n", disk->path.c_str(), disk->size / (1024.0 * 1024.0));
+            COM_WRN("failed to load checkpoint snapshot from '%s' (offset = %zu, %.3f MiB)\n",
+                    disk->resolved_path().c_str(), disk->offset, disk->size / (1024.0 * 1024.0));
             return false;
         }
-        COM_INF("loaded checkpoint snapshot from '%s' (%.3f MiB, %.2f ms)\n",
-                disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        COM_INF("loaded checkpoint snapshot from '%s' (offset = %zu, %.3f MiB, %.2f ms)\n",
+                disk->resolved_path().c_str(), disk->offset, disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
         return true;
     }
 
@@ -3621,13 +3635,14 @@ bool common_prompt_checkpoint::load_dft(
     }
     if (disk) {
         const int64_t t_start = ggml_time_us();
-        const size_t n = llama_state_seq_set_data_file(ctx, disk->path.c_str(), 0, disk->size, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+        const size_t n = llama_state_seq_set_data_file(ctx, disk->resolved_path().c_str(), disk->offset, disk->size, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
         if (n != disk->size) {
-            COM_WRN("failed to load checkpoint snapshot from '%s' (%.3f MiB)\n", disk->path.c_str(), disk->size / (1024.0 * 1024.0));
+            COM_WRN("failed to load checkpoint snapshot from '%s' (offset = %zu, %.3f MiB)\n",
+                    disk->resolved_path().c_str(), disk->offset, disk->size / (1024.0 * 1024.0));
             return false;
         }
-        COM_INF("loaded checkpoint snapshot from '%s' (%.3f MiB, %.2f ms)\n",
-                disk->path.c_str(), disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        COM_INF("loaded checkpoint snapshot from '%s' (offset = %zu, %.3f MiB, %.2f ms)\n",
+                disk->resolved_path().c_str(), disk->offset, disk->size / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
         return true;
     }
 
