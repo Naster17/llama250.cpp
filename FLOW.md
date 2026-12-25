@@ -1,13 +1,13 @@
 # FLOW.md — working memory, findings and ranked plan for llama250.cpp
 
-Last updated: 2026-12-21
+Last updated: 2026-12-25
 Repository: `/home/nik/Documents/llama250.cpp` (`Naster17/llama250.cpp`, remote `fork`)
-Current tested code commit: `0752219ac` (`speculative : use uniform DFlash draft block length across parallel sequences`),
-applied on upstream `ddf699022c3ad086134cb41aa1d6f0cea66c8996` as patch series 0001-0021.
+Current tested code commit: `7201f11f5` (`lora : scale rank intermediates instead of full deltas`),
+applied on upstream `5090ef2882aa8c665218b633b840ef48afd186c0` as patch series 0001-0020.
 Check `git log --oneline -1` for the exact current docs HEAD.
-Upstream base in `patches/README.md`: `ddf699022c3ad086134cb41aa1d6f0cea66c8996`
-Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from code `0752219ac` and reset to the
-final docs HEAD; binaries include patch 0021 (parallel DFlash2 fix).
+Upstream base in `patches/README.md`: `5090ef2882aa8c665218b633b840ef48afd186c0`
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from sync merge `eeb40a5c3` (code
+`7201f11f5`) and reset to the final docs HEAD; binaries include patch series 0001-0020.
 
 This file is the persistent work log / memory for the BC-250 llama.cpp work. Keep it in English
 (repository artifact rule). Append new findings and measurements under "Session log"; do not erase
@@ -164,53 +164,63 @@ Hard rules:
 - Remotes:
   - `fork` = `https://github.com/Naster17/llama250.cpp.git`
   - `upstream` = `https://github.com/ggml-org/llama.cpp`
-- `master` was `2ce887385` before the 2026-12-20 sync; the 2026-12-21 sync merge commit is
-  `e3acaf47a` (`merge: sync upstream llama.cpp 50283ac0e and preserve BC-250 patch series`).
-- Sync branch `sync/upstream-50283ac0e` = upstream `50283ac0e` + replayed patches 0001-0023
-  (code `5d3df6fc8`); merged into `master` preserving the fork history.
-- Sync highlights: 26 upstream commits (`ddf699022..50283ac0e`), including sparse-attention
-  `--kv-offload-dir` #34174, MoE cache warmup #35301, DFlash2 redundant-copy removal #35371,
-  token-aware Muse Glimmer/Spark parser #35283, BF16 matmul Vulkan CI fix #35244, server router
-  eviction guard #35268, OpenCL gated-delta-net/LLM changes, and new model/convert work.
+- `master` was `2ce887385` before the 2026-12-20 sync; the 2026-12-21 sync merge was
+  `e3acaf47a`; the 2026-12-25 sync merge commit is `eeb40a5c3`
+  (`merge: sync upstream llama.cpp 5090ef288 and preserve BC-250 patch series`).
+- Sync branch `sync/upstream-5090ef288` = upstream `5090ef288` + replayed patches 0001-0020
+  (code `7201f11f5`); merged into `master` preserving the fork history.
+- Sync highlights: 129 upstream commits (`50283ac0e..5090ef288`), including upstream superseding
+  the former patches 0012/0013 (short-row `GET_ROWS` #34419) and 0016 (density gate for
+  `MUL_MAT_VEC_ID` #27332), GLM-5.4 text support #35707, FP8 KV flash attention in Vulkan
+  #35377, MoE host-resident prefetch skip #35518, DFlash target feature gather #35642, OpenCL
+  qwen4exp sparse flash attention #35463, server disk prompt cache #32303 and sparse-attention
+  KV mmap offload #34174. Patched `glm-dsa.cpp` was updated for the SWA cache-type constructor.
   No upstream RPC protocol changes; patched protocol remains major 12 minor 2.
-- Old code commits replaced in history by the replay on the new base:
-  - `5d3df6fc8` lora : scale rank intermediates instead of full deltas
-  - `5fc87ac18` rpc : optional BF16 and Q8_0 activation wire
-  - `99d02a754` speculative : use uniform DFlash draft block length across parallel sequences
-  - `90dc7e8ec` speculative : expose DFlash adaptive EMA and allowance parameters
-  - `1d6439517` speculative : adapt DFlash draft length to recent acceptance
-  - `9ea7f7ffa` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
-  - `224c66446` vulkan : fix density gate call in codegen
-  - `cb7619cca` vulkan : use density gate for MUL_MAT_VEC_ID path
-  - `fd26441a2` llama : use MADV_POPULATE_READ on Linux to improve TTFT
-  - `84d7a7cda` vulkan : write unpinned async uploads directly into host-visible buffers
-  - `1c08e3751` vulkan: fix get_rows shader recipe types
-  - `6d5d11de6` vulkan: faster get_rows for short rows
-  - `6b79a734f` rpc : age out cached server graphs to bound worker memory
-  - `1f680179b` vulkan : skip whole-cache dequantization in scalar FA on AMD RDNA1
-  - `3ca45a028` vulkan : enable scalar FA shmem staging on AMD RDNA UMA
-- Worktrees: `/home/nik/Documents/llama250.cpp` main; `/home/nik/tmp/llama-sync-50283`
-  clean replay of patches 0001-0023 on `50283ac0e` (`sync/upstream-50283ac0e`). Old verification
+- Replayed code commits on upstream `5090ef288`:
+  - `7201f11f5` lora : scale rank intermediates instead of full deltas
+  - `3b5352360` rpc : optional BF16 and Q8_0 activation wire
+  - `34a941d0b` speculative : use uniform DFlash draft block length across parallel sequences
+  - `48f6896d8` speculative : expose DFlash adaptive EMA and allowance parameters
+  - `742211674` speculative : adapt DFlash draft length to recent acceptance
+  - `3e0d1544b` qwen4exp : cache hot PLE rows in RAM and upload dequantized embeddings
+  - `9ac6b130b` vulkan : fix density gate call in codegen
+  - `2c251be29` llama : use MADV_POPULATE_READ on Linux to improve TTFT
+  - `0749353a6` vulkan : write unpinned async uploads directly into host-visible buffers
+  - `e9340bbbc` rpc : age out cached server graphs to bound worker memory
+  - `7a2c97f0d` vulkan : skip whole-cache dequantization in scalar FA on AMD RDNA1
+  - `e2eb2ca96` vulkan : enable scalar FA shmem staging on AMD RDNA UMA
+  - `3cc59f52c` kv-cache: support the SWA cache types with DeepSeek V4.1
+  - `007db3c0f` kv-cache: simplify the SWA cache types (also fixes the glm-dsa call site)
+  - `e1c7b0b04` kv-cache : add --cache-type-k-swa / --cache-type-v-swa
+  - `202a27a08` server : keep prompt checkpoints in device buffers with async eviction
+  - `1f4d5f5e5` llama : add independent on-device sequence-state snapshots
+  - `8a76784c4` common : warm up full ubatch with diverse tokens
+  - `3c439570e` vulkan : split K for skinny partial-N matmuls
+  - `cbe3c3c66` rpc : fix async graph lifetime and internal op serialization
+- Worktrees: `/home/nik/Documents/llama250.cpp` main; `/home/nik/tmp/llama-sync-5090`
+  clean replay of patches 0001-0020 on `5090ef288` (`sync/upstream-5090ef288`). Old verification
   worktrees removed during /tmp cleanup; keep only the active sync worktree.
 - Branches: `master`; old `pr-35154`, `pr-35154-swa-cache`, `sparse-full-attn`,
   `sync/upstream-*`, `vulkan-uma-cached-host-buffers` (historical/exploration).
 - Remote `~/llama250.cpp` has only `origin = ggml-org/llama.cpp`; it has **no `fork` remote**.
   Deliver local commits with `git bundle` + `git fetch /tmp/bundle master && git reset --hard FETCH_HEAD`.
-- Patch 0021 (`99d02a754`) fixes the parallel-slot DFlash2 crash: adaptive draft lengths were
-  per-sequence but the combined DFlash draft batch assumed a uniform `[block_size, n_blocks]`
-  layout. `common_draft_len()` now uses the shortest pending length among active sequences and
-  records the actual submitted length before building base/DFlash2/DSpark blocks.
-- Patch 0022 (`5fc87ac18`) adds opt-in `GGML_RPC_WIRE_BF16` / `GGML_RPC_WIRE_Q8_0` activation
-  wire compression and bumps RPC minor to 2 (`rpc_msg_get_tensor_req` gains `flags`). It is
-  deliberately not enabled by default; on Q5_K_XL Muse BF16 gives ~+7% pp while Q8_0 is neutral
-  (and lossy), and boundary traffic is mostly hidden by pipeline overlap.
-- Patch 0023 (`5d3df6fc8`) moves LoRA scalar scaling from the full `[out, ...]` delta to the small
-  `[rank, ...]` intermediate before the B matmul (and skips scale when it is 1.0), covering
-  `build_lora_mm`, `build_lora_mm_id`, and token-embedding LoRA. Muse Q5_K_XL + LoRA + DFlash2
-  acceptance/draft counts are unchanged.
-- Hosts `.104` and `.105` are synced to `e3acaf47a` (sync merge) and full-built with
-  `cmake --build build -j16` rc=0 on 2026-12-21; binaries include upstream `50283ac0e` and patches
-  0001-0023. **All test servers were stopped after verification; no `llama-server` or
+- Patch 0018 (`34a941d0b`, formerly 0021) fixes the parallel-slot DFlash2 crash: adaptive draft
+  lengths were per-sequence but the combined DFlash draft batch assumed a uniform
+  `[block_size, n_blocks]` layout. `common_draft_len()` now uses the shortest pending length
+  among active sequences and records the actual submitted length before building
+  base/DFlash2/DSpark blocks.
+- Patch 0019 (`3b5352360`, formerly 0022) adds opt-in `GGML_RPC_WIRE_BF16` /
+  `GGML_RPC_WIRE_Q8_0` activation wire compression and bumps RPC minor to 2
+  (`rpc_msg_get_tensor_req` gains `flags`). It is deliberately not enabled by default; on
+  Q5_K_XL Muse BF16 gives ~+7% pp while Q8_0 is neutral (and lossy), and boundary traffic is
+  mostly hidden by pipeline overlap.
+- Patch 0020 (`7201f11f5`, formerly 0023) moves LoRA scalar scaling from the full `[out, ...]`
+  delta to the small `[rank, ...]` intermediate before the B matmul (and skips scale when it is
+  1.0), covering `build_lora_mm`, `build_lora_mm_id`, and token-embedding LoRA. Muse Q5_K_XL +
+  LoRA + DFlash2 acceptance/draft counts are unchanged.
+- Hosts `.104` and `.105` are synced to `eeb40a5c3` (sync merge) and full-built with
+  `cmake --build build -j16` rc=0 on 2026-12-25; binaries include upstream `5090ef288` and
+  patches 0001-0020. **All test servers were stopped after verification; no `llama-server` or
   `ggml-rpc-server` is running on either host.**
 - GitHub CI/CD is disabled for the fork: `200a75d2f` renames all 69 active
   `.github/workflows/*.{yml,yaml}` to `.disabled` (so upstream syncs cannot silently re-enable
@@ -221,19 +231,16 @@ Hard rules:
   available RAM (`.104` 1.3G, `.105` 0.2G) and `.105` worker had been started without
   `GGML_VK_MAX_NODES_PER_SUBMIT=500`. The server process died on a repro request; its in-memory
   150k prompt context/checkpoints were lost (no disk prompt cache was configured).
-- Current running config (safe, balanced): `.105` clean worker with
-  `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`;
-  `.104:8080` server launched with `-ts 535,465 -c 262144 -cvram 256 -cram 8192
-  --cache-disk /home/nik/.cache/llama-server-prompt --cache-disk-max-size 32768`, all other
-  user flags unchanged (`-c 300000 -ts 570,430` previously overloaded `.105`; the first
-  `-ts` value goes to `RPC0`/`.105`, second to local `Vulkan0`/`.104`). Startup headroom is now
+- Last known safe launch config (2026-12-21, not running as of 2026-12-25): `.105` clean worker
+  with `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`; `.104:8080` server
+  with `-ts 535,465 -c 262144 -cvram 256 -cram 8192 --cache-disk
+  /home/nik/.cache/llama-server-prompt --cache-disk-max-size 32768`. Startup headroom was
   ~1.7G on `.104` and ~2.2G on `.105`. `--cache-disk` also disables device checkpoints
   (`ckpt_on_device` requires empty disk cache path), moving checkpoints to host memory and
-  removing RPC device-checkpoint allocations. Disk prompt cache is enabled for future recovery;
-  current server log: `/tmp/muse_safe_final2.log`.
-- `patches/` contains 0001-0023 re-exported against `50283ac0e` (README base updated); replay
-  `git am -3 patches/00*.patch` on `50283ac0e` rc=0, 23 commits, code tree identical to `master`.
-- Patch replay on `50283ac0e`: `git am -3 patches/00*.patch` -> `AM_RC=0`, 23 commits, code tree
+  removing RPC device-checkpoint allocations.
+- `patches/` contains 0001-0020 re-exported against `5090ef288` (README base updated); replay
+  `git am -3 patches/00*.patch` on `5090ef288` rc=0, 20 commits, code tree identical to `master`.
+- Patch replay on `5090ef288`: `git am -3 patches/00*.patch` -> `AM_RC=0`, 20 commits, code tree
   identical to `master` (excluding docs/patches/bench files).
 
 ### Hosts
@@ -1290,6 +1297,35 @@ Key upstream issues/PRs to revisit:
   `GGML_VK_ALLOW_SYSMEM_FALLBACK=0 GGML_VK_MAX_NODES_PER_SUBMIT=500`. Health/tiny request OK;
   server remains running on `.104:8080` (do not kill without user approval). Full 150k prompt
   repro not rerun because prefill is ~18 min.
+
+### 2026-12-25 — Upstream sync `50283ac0e → 5090ef288` (129 commits)
+
+- Fetched `upstream/master` at `5090ef2882aa8c665218b633b840ef48afd186c0` (129 commits after
+  `50283ac0e`). Created worktree `/home/nik/tmp/llama-sync-5090` and branch
+  `sync/upstream-5090ef288`; replayed old patches on the new base.
+- Upstream already includes former patches 0012/0013 (short-row `GET_ROWS` #34419) and 0016
+  (density gate for `MUL_MAT_VEC_ID` #27332): dropped there. Remaining 20 patches replayed with
+  `git am -3`; conflicts resolved: patch 0013 (`MADV_POPULATE_READ`) merged with upstream MoE
+  prefetch skip #35518 and Apple speculative-page fix #34961, and patch 0014 (density gate in
+  codegen, `if (plan)` branch) kept. Patch 0007 needed one new call site in upstream
+  `src/models/glm-dsa.cpp` (SWA cache-type args); folded into the 0007 commit via autosquash.
+- Merged `sync/upstream-5090ef288` into `master` as `eeb40a5c3`; code tree identical to
+  `sync/upstream-5090ef288`; no active GitHub workflow files returned (all remain `.disabled`).
+- Re-exported 20 patches against `5090ef288` (former 0014→0012, 0015→0013, 0017→0014,
+  0018→0015, 0019→0016, 0020→0017, 0021→0018, 0022→0019, 0023→0020); README updated.
+  Clean replay on `5090ef288` in `/tmp/opencode/llama-verify-5090`: `AM_RC=0`, 20 commits, code
+  tree identical to `master`.
+- Initial host build failed on both hosts at `src/models/glm-dsa.cpp:263` (old
+  `llama_kv_cache_dsa_iswa` argument list); fixed in patch 0007, rebased sync branch, re-merged.
+  Rebuilt both hosts from `eeb40a5c3`: `cmake --build build -j16` **rc=0** on `.104` and `.105`.
+- Verification on `.105` (build from `eeb40a5c3`): `test-backend-ops -b Vulkan0 -o GET_ROWS`
+  OK 3/3 backends; `-o MUL_MAT_ID` OK 3/3; `-o FLASH_ATTN_EXT -p "hsk=256"` OK 3/3;
+  `test-llama-mmap` 493 assertions / 0 failures / 1 skipped; `test-chat` all tests passed;
+  `test-rpc-multi-server 127.0.0.1:50352 127.0.0.1:50353` rc=0 with two local
+  `ggml-rpc-server` processes on `Vulkan0`, killed afterwards.
+- Both hosts remain idle; no `llama-server` or `ggml-rpc-server` processes running. No model
+  inference smoke or perf benchmark was run in this sync. All `/tmp` bundles from this sync
+  are under `/tmp/opencode/llama250-5090*.bundle`.
 
 ### Earlier history (compressed)
 
