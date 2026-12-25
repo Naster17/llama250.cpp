@@ -5,6 +5,7 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -518,6 +519,12 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
 bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache_state & state) {
     server_prompt_cache_state res;
 
+    if (limit_size > 0 && it->size > limit_size) {
+        SRV_WRN("skipping '%s': size %.3f MiB exceeds disk cache limit %.3f MiB\n",
+                it->name.c_str(), it->size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return false;
+    }
+
     const int64_t t_start = ggml_time_us();
 
     try {
@@ -527,6 +534,19 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         cur.name = it->name;
         cur.size = it->size;
         const auto header = read_header(in, compat, has_mtmd, cur);
+
+        const uint64_t state_size = header.size_main + header.size_drft + header.size_checkpoints;
+        if (limit_size > 0 && state_size > limit_size) {
+            SRV_WRN("skipping '%s': state size %.3f MiB exceeds disk cache limit %.3f MiB\n",
+                    it->name.c_str(), state_size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return false;
+        }
+        const size_t mem_available = llama_get_memory_available();
+        if (mem_available > 0 && state_size > mem_available / 2) {
+            SRV_WRN("skipping '%s': state size %.3f MiB exceeds available memory budget %.3f MiB\n",
+                    it->name.c_str(), state_size / (1024.0 * 1024.0), mem_available / 2 / (1024.0 * 1024.0));
+            return false;
+        }
 
         res.prompt.tokens = std::move(cur.tokens);
 
@@ -684,6 +704,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0 && state_size_new > limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    const size_t mem_available = llama_get_memory_available();
+    if (mem_available > 0 && state_size_new > mem_available / 2) {
+        SRV_WRN(" - prompt state size %.3f MiB exceeds available memory budget %.3f MiB, skipping\n",
+                state_size_new / (1024.0 * 1024.0), mem_available / 2 / (1024.0 * 1024.0));
         return nullptr;
     }
 

@@ -38,6 +38,7 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <new>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -3302,21 +3303,22 @@ private:
             params_base.cache_disk_path.empty() &&
             params_base.slot_save_path.empty();
 
+        size_t ckpt_need_bytes = 0;
         if (ckpt_on_device) {
             const llama_state_seq_flags host_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-            size_t need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
+            ckpt_need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
             if (ctx_dft) {
-                need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
+                ckpt_need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
             }
-            if (need_bytes == 0) {
+            if (ckpt_need_bytes == 0) {
                 ckpt_on_device = false;
             } else if (params_base.cache_ckpt_device_mib > 0) {
                 const size_t limit = (size_t) params_base.cache_ckpt_device_mib * 1024ull * 1024ull;
-                if (need_bytes > limit) {
+                if (ckpt_need_bytes > limit) {
                     SLT_INF(slot, "context checkpoint (%.3f MiB) exceeds device checkpoint limit (%d MiB), keeping it in host memory\n",
-                            need_bytes / 1024.0 / 1024.0, params_base.cache_ckpt_device_mib);
+                            ckpt_need_bytes / 1024.0 / 1024.0, params_base.cache_ckpt_device_mib);
                     ckpt_on_device = false;
-                } else if (!checkpoint_device_make_room(slot, need_bytes)) {
+                } else if (!checkpoint_device_make_room(slot, ckpt_need_bytes)) {
                     SLT_WRN(slot, "failed to make room in device checkpoint limit (%d MiB), keeping context checkpoint in host memory\n",
                             params_base.cache_ckpt_device_mib);
                     ckpt_on_device = false;
@@ -3324,13 +3326,50 @@ private:
             }
         }
 
+        if (!ckpt_on_device) {
+            const llama_state_seq_flags host_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+            ckpt_need_bytes = llama_state_seq_get_size_ext(ctx_tgt, slot.id, host_flags);
+            if (ctx_dft) {
+                ckpt_need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
+            }
+
+            // host checkpoints can grow with the context, keep a reserve for compute and prompt cache
+            auto ckpt_fits = [&]() {
+                const size_t avail = llama_get_memory_available();
+                if (avail == 0) {
+                    return true;
+                }
+                const size_t reserve = std::max<size_t>(256ull * 1024 * 1024, avail / 4);
+                const size_t allowed = avail > reserve ? avail - reserve : 0;
+                return ckpt_need_bytes <= std::min<size_t>(allowed, 96ull * 1024 * 1024);
+            };
+
+            while (!ckpt_fits() && !slot.prompt.checkpoints.empty()) {
+                const auto & old = *slot.prompt.checkpoints.front();
+                SLT_WRN(slot, "erasing oldest context checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB) to make room for a new checkpoint (%.3f MiB)\n",
+                        old.n_tokens, (float) old.size() / 1024 / 1024, (float) ckpt_need_bytes / 1024 / 1024);
+                slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            }
+            if (!ckpt_fits()) {
+                SLT_WRN(slot, "skipping context checkpoint (%.3f MiB): not enough available memory\n",
+                        (float) ckpt_need_bytes / 1024 / 1024);
+                return;
+            }
+        }
+
         const llama_state_seq_flags ckpt_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
             (ckpt_on_device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
 
-        cur.update_tgt(ctx_tgt, slot.id, ckpt_flags);
-        cur.update_dft(ctx_dft, slot.id, ckpt_flags);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        try {
+            cur.update_tgt(ctx_tgt, slot.id, ckpt_flags);
+            cur.update_dft(ctx_dft, slot.id, ckpt_flags);
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        } catch (const std::bad_alloc & e) {
+            SLT_WRN(slot, "failed to allocate context checkpoint (%.3f MiB): %s, skipping\n",
+                    (float) ckpt_need_bytes / 1024 / 1024, e.what());
+            return;
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
