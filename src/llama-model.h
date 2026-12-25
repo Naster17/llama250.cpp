@@ -1059,6 +1059,9 @@ struct llama_model {
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;
 
+    // drop the page cache of the given rows of a lazy tensor
+    bool evict_rows(const struct ggml_tensor * t, const int32_t * rows, size_t n_rows) const;
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 

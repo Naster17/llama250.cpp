@@ -2409,6 +2409,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (ubatch.token && !ubatch.has_embd()) {
+        model.evict_rows(model.tok_embd, ubatch.token, ubatch.n_tokens);
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;

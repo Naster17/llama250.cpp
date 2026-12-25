@@ -2873,6 +2873,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--lazy-tensor"}, "PATTERN",
+        "regex pattern of tensors to read on demand from the mapped file instead of keeping them resident\n"
+        "forces the matched tensors to CPU mapped buffers; requires mmap and a lazy mode other than off",
+        [](common_params & params, const std::string & value) {
+            params.lazy_tensor = value;
+        }
+    ).set_env("LLAMA_ARG_LAZY_TENSOR"));
+    add_opt(common_arg(
+        {"--lazy-evict"},
+        "drop the page cache of lazy token embedding rows after each ubatch",
+        [](common_params & params) {
+            params.lazy_evict = true;
+        }
+    ).set_env("LLAMA_ARG_LAZY_EVICT"));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"

@@ -60,6 +60,9 @@ struct llama_mmap {
     // fault in [first, last) and wait for the reads; false if it did not (no MADV_POPULATE_READ, or NUMA)
     bool populate(size_t first, size_t last);
 
+    // drop the page cache for [first, last); false if the platform does not support it
+    bool evict(size_t first, size_t last);
+
     void unmap_fragment(size_t first, size_t last);
 
     static const bool SUPPORTED;

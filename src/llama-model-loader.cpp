@@ -1189,14 +1189,27 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
     return ggml_backend_dev_buffer_type(cpu_dev);
 }
 
+void llama_model_loader::lazy_read::set_pattern(const char * pattern) {
+    has_pattern = pattern != nullptr && pattern[0] != '\0';
+    if (has_pattern) {
+        try {
+            this->pattern = std::regex(pattern);
+        } catch (const std::regex_error & e) {
+            throw std::runtime_error(format("invalid lazy tensor pattern '%s': %s", pattern, e.what()));
+        }
+    }
+}
+
 bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
     if (mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
 
+    const bool matched = matches(name);
+
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+    if (!matched && mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }
 
@@ -1504,7 +1517,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    if ((flags & TENSOR_READ_LAZY) || lazy.matches(tn.str())) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
