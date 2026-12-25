@@ -1,13 +1,37 @@
 #include "parsers.h"
 
+namespace {
+
+struct muse_dialect final : common_chat_dialect {
+    bool is_freeform_reasoning;
+
+    explicit muse_dialect(bool is_freeform_reasoning)
+        : is_freeform_reasoning(is_freeform_reasoning) {}
+
+    const char * name() const override { return "Muse"; }
+
+    void adjust_caps(chat_template_caps & caps) const override {
+        // Muse Glimmer interpolates reasoning_strength verbatim without validating it;
+        // Muse Spark and Muse Glimmer 1.5 define reasoning_effort_map, which caps_get infers directly.
+        if (is_freeform_reasoning) {
+            jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high", "xhigh" });
+        }
+    }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
 // Muse Glimmer and Muse Spark parser.
 // The assistant turn is a list of messages:
 //   <|start|>assistant to=self<|message|>REASONING<|eom|>
 //   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
 //   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
 //   <|start|>assistant to=user<|message|>CONTENT<|eom|>
-common_chat_params common_chat_params_init_muse(const common_chat_template &          tmpl,
-                                                const autoparser::generation_params & inputs) {
+common_chat_params muse_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -84,8 +108,8 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+            auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
+            auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -94,13 +118,34 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
 
                 std::vector<common_peg_parser> arg_rules;
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                    auto types = prop.schema->value_types();
+
                     auto value_parser = p.eps();
-                    if (prop.schema->may_be_string()) {
+                    if (types.is_only(common_chat_schema::TYPE_STRING)) {
                         value_parser = string_value;
+                    } else if (types.has(common_chat_schema::TYPE_STRING)) {
+                        // The string alternative accepts any text, so only the parser needs the JSON alternatives.
+                        auto json_value = p.choice();
+                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
+                            json_value |= p.json_object();
+                        }
+                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
+                            json_value |= p.json_array();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
+                            json_value |= p.json_number();
+                        }
+                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+                            json_value |= p.json_bool();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NULL)) {
+                            json_value |= p.json_null();
+                        }
+                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | string_value, "xml-arg-string");
                     } else {
                         value_parser = p.tool_arg_json_value(
                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+                            + arg_close;
                     }
 
                     arg_rules.push_back(p.tool_arg(
@@ -147,4 +192,18 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Muse Glimmer and Muse Spark format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
+    if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+        const bool is_freeform_reasoning =
+            src.find("reasoning_strength") != std::string::npos &&
+            src.find("reasoning_effort_map") == std::string::npos;
+        return std::make_unique<muse_dialect>(is_freeform_reasoning);
+    }
+    return nullptr;
 }
