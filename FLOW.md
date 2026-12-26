@@ -1555,7 +1555,14 @@ Key upstream issues/PRs to revisit:
   the exact production env/config (`cram 512`, `GGML_VK_ALLOW_SYSMEM_FALLBACK=0`,
   `GGML_VK_MAX_NODES_PER_SUBMIT=500`, DFlash adaptive 0.30/0.50), loaded model and listening on
   `:8080`. Initial idle maps: `.104` 522 total / 73 dri, `.105` 390 / 67 (down from 53408 /
-  51283 before restart). Long-session map stability is to be checked as user traffic runs.
+  51283 before restart).
+- Live check on the restarted `.104`: 30 short chat requests (~1.7k generated tokens) moved
+  `/proc/27086/maps` from 522/73 to 1833-1973/~1000-1121 dri after the 256-entry live graph
+  cache filled, then maps fluctuated within that range (no monotonic growth; the old binary
+  grew +54 maps/10 s to 53408 absent cleanup). The retained small mappings match cached graph
+  resources (~250 x 80 KiB, ~250 x 16 KiB, ~490 x 4 KiB), far below `vm.max_map_count=65530`.
+  Server remains running with log `/home/nik/tmp/llama-server-8080.log`; production prompt
+  cache and checkpoints were left intact.
 - Existing local tests were not rerun because the change is Vulkan-only. Note the local focused
   RADV smoke test did not reproduce the production map growth on the 760M device, so the live
   `.104` session remains the deciding check.
