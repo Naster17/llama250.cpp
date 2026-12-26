@@ -1,13 +1,15 @@
 # FLOW.md — working memory, findings and ranked plan for llama250.cpp
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 Repository: `/home/nik/Documents/llama250.cpp` (`Naster17/llama250.cpp`, remote `fork`)
-Current tested code commit: `7201f11f5` (`lora : scale rank intermediates instead of full deltas`),
-applied on upstream `5090ef2882aa8c665218b633b840ef48afd186c0` as patch series 0001-0020.
+Current tested code commit: `d57920747` (`server : write checkpoint payloads directly and defer full cache saves`),
+applied on upstream `5090ef2882aa8c665218b633b840ef48afd186c0` as patch series 0001-0025.
 Check `git log --oneline -1` for the exact current docs HEAD.
 Upstream base in `patches/README.md`: `5090ef2882aa8c665218b633b840ef48afd186c0`
-Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from sync merge `eeb40a5c3` (code
-`7201f11f5`) and reset to the final docs HEAD; binaries include patch series 0001-0020.
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from the patch 0026 code commit and
+reset to the final docs HEAD; binaries include patch series 0001-0026. `.104:8080` runs from
+`/home/nik/tmp/start_llama_104.sh` with log `/home/nik/tmp/llama-server-8080.log`; `.105:50052`
+runs `./build/bin/ggml-rpc-server` with log `/home/nik/tmp/ggml-rpc-server-50052.log`.
 
 This file is the persistent work log / memory for the BC-250 llama.cpp work. Keep it in English
 (repository artifact rule). Append new findings and measurements under "Session log"; do not erase
@@ -1521,6 +1523,42 @@ Key upstream issues/PRs to revisit:
   Repaired `patches/0024-...patch` (it carried only the 3-line `fadvise_dontneed` hunk) and verified
   all patches `0001-0025` apply cleanly to upstream `5090ef288` with source dirs matching the
   working tree; committed on `master` and pushed to `fork/master`.
+
+### 2026-12-26 — fix Vulkan map_count leak on long Muse sessions (patch 0026)
+
+- Repeat `std::bad_alloc` / Vulkan OOM on the production `.104` server running `d57920747`
+  was traced read-only to `vm.max_map_count = 65530` exhaustion: `/proc/<pid>/maps` had 53408
+  lines, 51283 of them separate 4 KiB `/dev/dri/renderD128` mappings, and grew about 54 per
+  10 s of generation while idle stayed flat; RAM and GTT were not exhausted (`MemAvailable`
+  ~1.9 GB, `gtt_used` ~12.3/15.9 GB).
+- Root cause in `ggml/src/ggml-vulkan/ggml-vulkan.cpp`: `vk_graphs_retired` captures were
+  freed only by `ggml_vk_graph_cleanup()` via `ggml_backend_vk_synchronize()`, while the DFlash
+  draft context with device-side embedding rows never calls backend synchronize. Its adaptive
+  graph shapes retired captures forever; its command pool (`ctx->compute_cmd_pool`), retained
+  `gc.contexts`, timeline semaphores and events also only reset in graph cleanup.
+- Patch 0026:
+  - `ggml_vk_synchronize()` now frees `vk_graphs_retired` after the queue fence wait and clears
+    `in_flight` on cached graphs except `active_capture_graph`, so captured graphs replay again
+    after host readback.
+  - `ggml_vk_graph_maybe_trim()` at both graph-compute exit paths runs synchronize + full graph
+    cleanup when `vk_graphs_retired.size() >= 16` or `gc.contexts.size() >= 256`, bounding
+    contexts that never call backend synchronize (DFlash draft).
+  - No CLI flags or format changes; patch exported as
+    `patches/0026-vulkan-free-retired-graphs-and-command-pools-between-syncs.patch`.
+- Verification: local Vulkan-enabled build (`cmake -B build-vk -DGGML_VULKAN=ON`, target
+  `ggml-vulkan`) compiles with rc=0 on Mesa RADV `AMD Radeon 760M`; patch series 0001-0026
+  replays cleanly with `git am` on upstream `5090ef288`, and `ggml-vulkan.cpp` matches `master`.
+  `.104` and `.105` full `cmake --build build -j8` rebuilt rc=0 after syncing `bd84bd2e7`.
+  `.105` `ggml-rpc-server` restarted (PID 27626, v12.2.0, log
+  `/home/nik/tmp/ggml-rpc-server-50052.log`); `.104` `llama-server` started detached via
+  `/home/nik/tmp/start_llama_104.sh` (PID 27086, log `/home/nik/tmp/llama-server-8080.log`) with
+  the exact production env/config (`cram 512`, `GGML_VK_ALLOW_SYSMEM_FALLBACK=0`,
+  `GGML_VK_MAX_NODES_PER_SUBMIT=500`, DFlash adaptive 0.30/0.50), loaded model and listening on
+  `:8080`. Initial idle maps: `.104` 522 total / 73 dri, `.105` 390 / 67 (down from 53408 /
+  51283 before restart). Long-session map stability is to be checked as user traffic runs.
+- Existing local tests were not rerun because the change is Vulkan-only. Note the local focused
+  RADV smoke test did not reproduce the production map growth on the 760M device, so the live
+  `.104` session remains the deciding check.
 
 ### Earlier history (compressed)
 

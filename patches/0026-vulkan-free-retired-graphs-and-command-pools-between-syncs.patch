@@ -1,0 +1,98 @@
+From 34bc03d3a4df115b66c92e707979ed3219430480 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Sat, 26 Dec 2026 19:09:20 +0100
+Subject: [PATCH 26/26] vulkan : free retired graphs and command pools between syncs
+
+- free vk_graphs_retired in ggml_vk_synchronize() after the queue fence is waited
+- reset cached graph in_flight flags after synchronize except for the active capture
+- trim retired captures and command pool contexts at the end of graph compute when a backend context never calls backend synchronize, as with DFlash draft compute
+- cap retired captures and retained graph contexts so /proc/maps and vm.max_map_count remain bounded
+
+Assisted-by: deepseek-v4.1-flash-free
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 34 ++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1fe4b5400..a37a467f0 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17171,6 +17171,16 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ }
+ 
+ // Drop a graph's capture. Its last replay may still be running, so the pools are freed after the next synchronize.
++static constexpr size_t VK_MAX_RETIRED_GRAPHS = 16;
++static constexpr size_t VK_MAX_GRAPH_CONTEXTS = 256;
++
++static void ggml_vk_graph_free_retired(ggml_backend_vk_context * ctx) {
++    for (auto & r : ctx->vk_graphs_retired) {
++        r.destroy(ctx->device->device);
++    }
++    ctx->vk_graphs_retired.clear();
++}
++
+ static void ggml_vk_graph_retire(ggml_backend_vk_context * ctx, vk_cached_graph * graph) {
+     if (graph->resources.cmd_pool.pool || !graph->resources.descriptor_pools.empty()) {
+         ctx->vk_graphs_retired.push_back(std::move(graph->resources));
+@@ -17210,10 +17220,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->tensor_ctxs.clear();
+ 
+     // all of this context's submissions have completed, so its dropped captures can be freed and none of its graphs is in flight
+-    for (auto & r : ctx->vk_graphs_retired) {
+-        r.destroy(ctx->device->device);
+-    }
+-    ctx->vk_graphs_retired.clear();
++    ggml_vk_graph_free_retired(ctx);
+     for (auto & [key, graph] : ctx->vk_graphs) {
+         graph->in_flight = false;
+     }
+@@ -17222,6 +17229,15 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+     ctx->descriptor_set_idx = 0;
+ }
+ 
++// Free retired captures and reused command buffers even if the caller never calls backend synchronize.
++static void ggml_vk_graph_maybe_trim(ggml_backend_vk_context * ctx) {
++    if (ctx->vk_graphs_retired.size() >= VK_MAX_RETIRED_GRAPHS ||
++        ctx->gc.contexts.size() >= VK_MAX_GRAPH_CONTEXTS) {
++        ggml_vk_synchronize(ctx);
++        ggml_vk_graph_cleanup(ctx);
++    }
++}
++
+ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
+     if (ctx->keepalive_thread.joinable()) {
+@@ -17875,6 +17891,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+         }
+         ctx->compute_ctx.reset();
+     }
++
++    // the queue is idle here: free old captures and let captured graphs be replayed again
++    ggml_vk_graph_free_retired(ctx);
++    for (auto & [key, graph] : ctx->vk_graphs) {
++        if (graph.get() != ctx->active_capture_graph) {
++            graph->in_flight = false;
++        }
++    }
+ }
+ 
+ static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
+@@ -18924,6 +18948,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         if (!ctx->device->support_async) {
+             ggml_vk_synchronize(ctx);
+         }
++        ggml_vk_graph_maybe_trim(ctx);
+         return GGML_STATUS_SUCCESS;
+     }
+ 
+@@ -19502,6 +19527,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     if (!ctx->device->support_async) {
+         ggml_vk_synchronize(ctx);
+     }
++    ggml_vk_graph_maybe_trim(ctx);
+ 
+     return ctx->device->device_lost ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+ 
+-- 
+2.56.1
+

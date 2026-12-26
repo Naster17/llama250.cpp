@@ -17171,6 +17171,16 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 }
 
 // Drop a graph's capture. Its last replay may still be running, so the pools are freed after the next synchronize.
+static constexpr size_t VK_MAX_RETIRED_GRAPHS = 16;
+static constexpr size_t VK_MAX_GRAPH_CONTEXTS = 256;
+
+static void ggml_vk_graph_free_retired(ggml_backend_vk_context * ctx) {
+    for (auto & r : ctx->vk_graphs_retired) {
+        r.destroy(ctx->device->device);
+    }
+    ctx->vk_graphs_retired.clear();
+}
+
 static void ggml_vk_graph_retire(ggml_backend_vk_context * ctx, vk_cached_graph * graph) {
     if (graph->resources.cmd_pool.pool || !graph->resources.descriptor_pools.empty()) {
         ctx->vk_graphs_retired.push_back(std::move(graph->resources));
@@ -17210,16 +17220,22 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->tensor_ctxs.clear();
 
     // all of this context's submissions have completed, so its dropped captures can be freed and none of its graphs is in flight
-    for (auto & r : ctx->vk_graphs_retired) {
-        r.destroy(ctx->device->device);
-    }
-    ctx->vk_graphs_retired.clear();
+    ggml_vk_graph_free_retired(ctx);
     for (auto & [key, graph] : ctx->vk_graphs) {
         graph->in_flight = false;
     }
     ctx->gc.contexts.clear();
     ctx->pipeline_descriptor_set_requirements = 0;
     ctx->descriptor_set_idx = 0;
+}
+
+// Free retired captures and reused command buffers even if the caller never calls backend synchronize.
+static void ggml_vk_graph_maybe_trim(ggml_backend_vk_context * ctx) {
+    if (ctx->vk_graphs_retired.size() >= VK_MAX_RETIRED_GRAPHS ||
+        ctx->gc.contexts.size() >= VK_MAX_GRAPH_CONTEXTS) {
+        ggml_vk_synchronize(ctx);
+        ggml_vk_graph_cleanup(ctx);
+    }
 }
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
@@ -17874,6 +17890,14 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
         ctx->compute_ctx.reset();
+    }
+
+    // the queue is idle here: free old captures and let captured graphs be replayed again
+    ggml_vk_graph_free_retired(ctx);
+    for (auto & [key, graph] : ctx->vk_graphs) {
+        if (graph.get() != ctx->active_capture_graph) {
+            graph->in_flight = false;
+        }
     }
 }
 
@@ -18924,6 +18948,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         if (!ctx->device->support_async) {
             ggml_vk_synchronize(ctx);
         }
+        ggml_vk_graph_maybe_trim(ctx);
         return GGML_STATUS_SUCCESS;
     }
 
@@ -19502,6 +19527,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
     }
+    ggml_vk_graph_maybe_trim(ctx);
 
     return ctx->device->device_lost ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
 
