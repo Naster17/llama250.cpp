@@ -17204,6 +17204,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 // Drop a graph's capture. Its last replay may still be running, so the pools are freed after the next synchronize.
 static constexpr size_t VK_MAX_RETIRED_GRAPHS = 16;
 static constexpr size_t VK_MAX_GRAPH_CONTEXTS = 256;
+static constexpr uint64_t VK_MAX_GRAPH_AGE_LOOKUPS = 512;
 
 static void ggml_vk_graph_free_retired(ggml_backend_vk_context * ctx) {
     for (auto & r : ctx->vk_graphs_retired) {
@@ -17249,6 +17250,18 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     }
 
     ctx->tensor_ctxs.clear();
+
+    // drop captures that have not been used for a while; the queue is idle during cleanup
+    for (auto it = ctx->vk_graphs.begin(); it != ctx->vk_graphs.end(); ) {
+        if (it->second.get() != ctx->active_capture_graph &&
+            ctx->vk_graph_lookup_count > it->second->last_use &&
+            ctx->vk_graph_lookup_count - it->second->last_use > VK_MAX_GRAPH_AGE_LOOKUPS) {
+            ggml_vk_graph_retire(ctx, it->second.get());
+            it = ctx->vk_graphs.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     // all of this context's submissions have completed, so its dropped captures can be freed and none of its graphs is in flight
     ggml_vk_graph_free_retired(ctx);
@@ -18803,7 +18816,7 @@ static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
 
 // Limits the cache when graphs keep appearing at new addresses. It must hold all graphs of one computation, or every lookup misses.
 // Each scheduler split is a graph, and with MoE experts on the CPU there is about one Vulkan split per layer.
-static constexpr size_t VK_MAX_CACHED_GRAPHS = 256;
+static constexpr size_t VK_MAX_CACHED_GRAPHS = 128;
 
 static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const void * key) {
     auto it = ctx->vk_graphs.find(key);
