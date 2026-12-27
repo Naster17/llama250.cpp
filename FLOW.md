@@ -6,8 +6,8 @@ Current tested code commit: `d57920747` (`server : write checkpoint payloads dir
 applied on upstream `5090ef2882aa8c665218b633b840ef48afd186c0` as patch series 0001-0025.
 Check `git log --oneline -1` for the exact current docs HEAD.
 Upstream base in `patches/README.md`: `5090ef2882aa8c665218b633b840ef48afd186c0`
-Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from the patch 0026 code commit and
-reset to the final docs HEAD; binaries include patch series 0001-0026. `.104:8080` runs from
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from the patch 0027 code commit and
+reset to the final docs HEAD; binaries include patch series 0001-0027. `.104:8080` runs from
 `/home/nik/tmp/start_llama_104.sh` with log `/home/nik/tmp/llama-server-8080.log`; `.105:50052`
 runs `./build/bin/ggml-rpc-server` with log `/home/nik/tmp/ggml-rpc-server-50052.log`.
 
@@ -1566,6 +1566,27 @@ Key upstream issues/PRs to revisit:
 - Existing local tests were not rerun because the change is Vulkan-only. Note the local focused
   RADV smoke test did not reproduce the production map growth on the 760M device, so the live
   `.104` session remains the deciding check.
+- Follow-up 2026-12-27: the 70,884-token session that ran until 20:53 grew `.104` `/proc/27086/maps`
+  to 18,881 total / 17,430 `/dev/dri`, so patch 0026 alone did not bound the live `vk_graphs`
+  cache: 256 retained captures on BC-250 cost roughly 65 small /dev/dri mappings each.
+  At ~01:39 the `.105` RPC worker crashed during a new 10,509-token prompt prefill; the `.104`
+  log (`/home/nik/tmp/llama-server-8080.log.prev`) ends with
+  `recv failed (bytes_recv=0, size_to_recv=8)` and
+  `ggml-rpc.cpp:919: Remote RPC server crashed or returned malformed response`, followed by a
+  gdb backtrace. The old worker log was overwritten on restart, but both processes had the
+  same unbounded capture-cache mapping growth.
+- Patch 0027: lower `VK_MAX_CACHED_GRAPHS` from 256 to 128 and evict cached graph captures
+  unused for more than 512 graph lookups in `ggml_vk_graph_cleanup()` while the queue is idle,
+  freeing their command/descriptor pools. No graph format, disk cache or CLI changes; active
+  graphs of the current computation stay cached (cap 128, age 512 lookups).
+- Verification: patch series 0001-0027 replays cleanly on upstream `5090ef288` and
+  `ggml-vulkan.cpp` matches `master`; local synthetic 300-distinct-graph test on RADV 760M:
+  `/dev/dri` mappings 778 with cap 256 -> 394 with cap 128; `.104`/`.105` full builds rc=0.
+  Restarted `.105` worker (PID 26546) and `.104` server (PID 5574, old log rotated to
+  `/home/nik/tmp/llama-server-8080.log.prev`). Long-context check: existing slot-0 request
+  prefilled 71,162 tokens at ~145-172 t/s, saved 835.988 MiB to disk cache, then continued
+  generation; after prefill `/proc` maps were `.104` 1,675 total / 921 dri and `.105` 1,405 /
+  847 dri (versus 18,881 / 17,430 after the previous 70k session). Server and worker healthy.
 
 ### Earlier history (compressed)
 
