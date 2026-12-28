@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e14922f771eee683387c147202991d7fd8c8c019 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Fri, 25 Dec 2026 21:11:57 +0100
-Subject: [PATCH 23/23] server : spill device checkpoints to disk and stream prompt states
+Subject: [PATCH 23/28] server : spill device checkpoints to disk and stream
+ prompt states
 
 - add --cache-ckpt-disk PATH: when the device checkpoint budget is
   exceeded, write the snapshot directly from device buffers to a file
@@ -31,20 +32,21 @@ Subject: [PATCH 23/23] server : spill device checkpoints to disk and stream prom
 Assisted-by: deepseek-v4.1-flash-free
 ---
  common/arg.cpp                     |  10 +
- common/common.cpp                  | 275 +++++++++++++++++++++++++--
- common/common.h                    |  22 +++
+ common/common.cpp                  | 275 ++++++++++++++++++++-
+ common/common.h                    |  22 ++
  include/llama.h                    |  29 +++
- src/llama-context.cpp              | 196 ++++++++++++++++++-
+ src/llama-context.cpp              | 196 ++++++++++++++-
  src/llama-context.h                |   2 +
- tools/server/server-context.cpp    |  79 ++++++--
- tools/server/server-slot-sched.cpp | 375 +++++++++++++++++++++++++++++++++++--
+ tools/server/server-context.cpp    |  79 ++++--
+ tools/server/server-slot-sched.cpp | 375 ++++++++++++++++++++++++++++-
  tools/server/server-slot-sched.h   |   9 +
  9 files changed, 950 insertions(+), 47 deletions(-)
+
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 5a189bb83..50b82bd5e 100644
+index 37a9a937d..b8a597658 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1787,6 +1787,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1790,6 +1790,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              }
          }
      ).set_env("LLAMA_ARG_CACHE_CKPT_VRAM").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -62,10 +64,10 @@ index 5a189bb83..50b82bd5e 100644
          {"-cdisk", "--cache-disk"}, "PATH",
          "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
 diff --git a/common/common.cpp b/common/common.cpp
-index 1b7570298..51d016215 100644
+index ee72bb04c..a5eae9503 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2995,6 +2995,44 @@ static std::shared_ptr<void> common_prompt_checkpoint_make_device_state(void * d
+@@ -3074,6 +3074,44 @@ static std::shared_ptr<void> common_prompt_checkpoint_make_device_state(void * d
  
  static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
  
@@ -110,7 +112,7 @@ index 1b7570298..51d016215 100644
  static void common_prompt_checkpoint_mark_device(uint64_t & device_order) {
      if (device_order == 0) {
          device_order = common_prompt_checkpoint_device_order.fetch_add(1, std::memory_order_relaxed);
-@@ -3003,11 +3041,21 @@ static void common_prompt_checkpoint_mark_device(uint64_t & device_order) {
+@@ -3082,11 +3120,21 @@ static void common_prompt_checkpoint_mark_device(uint64_t & device_order) {
  
  size_t common_prompt_checkpoint::size() const {
      std::lock_guard<std::mutex> lock(*state_mutex);
@@ -134,7 +136,7 @@ index 1b7570298..51d016215 100644
  size_t common_prompt_checkpoint::device_size() const {
      std::lock_guard<std::mutex> lock(*state_mutex);
      const size_t size_tgt = data_tgt_dev ? data_tgt_dev_size : 0;
-@@ -3020,6 +3068,11 @@ bool common_prompt_checkpoint::has_device() const {
+@@ -3099,6 +3147,11 @@ bool common_prompt_checkpoint::has_device() const {
      return (bool) data_tgt_dev || (bool) data_dft_dev;
  }
  
@@ -146,7 +148,7 @@ index 1b7570298..51d016215 100644
  uint64_t common_prompt_checkpoint::get_device_order() const {
      std::lock_guard<std::mutex> lock(*state_mutex);
      return device_order;
-@@ -3032,7 +3085,7 @@ int64_t common_prompt_checkpoint::get_n_tokens() const {
+@@ -3111,7 +3164,7 @@ int64_t common_prompt_checkpoint::get_n_tokens() const {
  
  bool common_prompt_checkpoint::empty() const {
      std::lock_guard<std::mutex> lock(*state_mutex);
@@ -155,7 +157,7 @@ index 1b7570298..51d016215 100644
  }
  
  void common_prompt_checkpoint::clear() {
-@@ -3046,6 +3099,8 @@ void common_prompt_checkpoint::clear() {
+@@ -3125,6 +3178,8 @@ void common_prompt_checkpoint::clear() {
      data_dft.clear();
      data_tgt_dev.reset();
      data_dft_dev.reset();
@@ -164,7 +166,7 @@ index 1b7570298..51d016215 100644
      data_tgt_dev_size = 0;
      data_dft_dev_size = 0;
      device_order = 0;
-@@ -3137,6 +3192,184 @@ bool common_prompt_checkpoint::to_host() {
+@@ -3216,6 +3271,184 @@ bool common_prompt_checkpoint::to_host() {
      return ok && !has_device();
  }
  
@@ -349,7 +351,7 @@ index 1b7570298..51d016215 100644
  void common_prompt_checkpoint::update_pos(
          int64_t n_tokens,
          llama_pos pos_min,
-@@ -3157,6 +3390,7 @@ void common_prompt_checkpoint::update_tgt(
+@@ -3236,6 +3469,7 @@ void common_prompt_checkpoint::update_tgt(
  
      std::lock_guard<std::mutex> lock_state(*state_mutex);
      std::lock_guard<std::mutex> lock_dev(*device_mutex);
@@ -357,7 +359,7 @@ index 1b7570298..51d016215 100644
  
      if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
          if (llama_state_seq_device_supported(ctx, seq_id, flags)) {
-@@ -3219,6 +3453,7 @@ void common_prompt_checkpoint::update_dft(
+@@ -3298,6 +3532,7 @@ void common_prompt_checkpoint::update_dft(
  
      std::lock_guard<std::mutex> lock_state(*state_mutex);
      std::lock_guard<std::mutex> lock_dev(*device_mutex);
@@ -365,7 +367,7 @@ index 1b7570298..51d016215 100644
  
      if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
          if (llama_state_seq_device_supported(ctx, seq_id, flags)) {
-@@ -3279,18 +3514,26 @@ bool common_prompt_checkpoint::load_tgt(
+@@ -3358,18 +3593,26 @@ bool common_prompt_checkpoint::load_tgt(
      }
  
      std::shared_ptr<void> dev;
@@ -396,7 +398,7 @@ index 1b7570298..51d016215 100644
      }
  
      std::lock_guard<std::mutex> lock(*device_mutex);
-@@ -3307,18 +3550,26 @@ bool common_prompt_checkpoint::load_dft(
+@@ -3386,18 +3629,26 @@ bool common_prompt_checkpoint::load_dft(
      }
  
      std::shared_ptr<void> dev;
@@ -427,7 +429,7 @@ index 1b7570298..51d016215 100644
      }
  
      std::lock_guard<std::mutex> lock(*device_mutex);
-@@ -3330,6 +3581,7 @@ void common_prompt_checkpoint::clear_tgt() {
+@@ -3409,6 +3660,7 @@ void common_prompt_checkpoint::clear_tgt() {
      std::lock_guard<std::mutex> lock(*state_mutex);
      data_tgt.clear();
      data_tgt_dev.reset();
@@ -435,7 +437,7 @@ index 1b7570298..51d016215 100644
      data_tgt_dev_size = 0;
      if (!data_dft_dev) {
          device_order = 0;
-@@ -3340,6 +3592,7 @@ void common_prompt_checkpoint::clear_dft() {
+@@ -3419,6 +3671,7 @@ void common_prompt_checkpoint::clear_dft() {
      std::lock_guard<std::mutex> lock(*state_mutex);
      data_dft.clear();
      data_dft_dev.reset();
@@ -444,10 +446,10 @@ index 1b7570298..51d016215 100644
      if (!data_tgt_dev) {
          device_order = 0;
 diff --git a/common/common.h b/common/common.h
-index 01afd67e4..42d1fc486 100644
+index 7e5b180bb..4bfc04adf 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -696,6 +696,7 @@ struct common_params {
+@@ -699,6 +699,7 @@ struct common_params {
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
      bool    cache_ckpt_device   = false; // keep prompt checkpoints in device (Vulkan/RPC) buffers
      int32_t cache_ckpt_device_mib = 1024; // max total MiB of device prompt checkpoints, -1 = no limit, 0 = disable
@@ -455,7 +457,7 @@ index 01afd67e4..42d1fc486 100644
      std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
-@@ -1416,6 +1417,12 @@ struct common_no_init_allocator : std::allocator<T> {
+@@ -1419,6 +1420,12 @@ struct common_no_init_allocator : std::allocator<T> {
  // sequence state data, filled by llama_state_seq_get_data_ext()
  using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
  
@@ -468,7 +470,7 @@ index 01afd67e4..42d1fc486 100644
  struct common_prompt_checkpoint {
      int64_t n_tokens;
  
-@@ -1434,6 +1441,10 @@ struct common_prompt_checkpoint {
+@@ -1437,6 +1444,10 @@ struct common_prompt_checkpoint {
      std::shared_ptr<void> data_dft_dev;
      size_t data_tgt_dev_size = 0;
      size_t data_dft_dev_size = 0;
@@ -479,7 +481,7 @@ index 01afd67e4..42d1fc486 100644
      uint64_t device_order = 0; // creation order of the device snapshot, 0 = host
  
      // shared_ptr keeps the checkpoint copyable/movable while serializing
-@@ -1446,8 +1457,11 @@ struct common_prompt_checkpoint {
+@@ -1449,8 +1460,11 @@ struct common_prompt_checkpoint {
      std::vector<uint8_t> data_spec;
  
      size_t size() const;
@@ -491,7 +493,7 @@ index 01afd67e4..42d1fc486 100644
      uint64_t get_device_order() const;
      int64_t get_n_tokens() const;
  
-@@ -1458,6 +1472,14 @@ struct common_prompt_checkpoint {
+@@ -1461,6 +1475,14 @@ struct common_prompt_checkpoint {
      // device buffers; returns false if any payload could not be materialized
      bool to_host();
  
@@ -507,10 +509,10 @@ index 01afd67e4..42d1fc486 100644
              int64_t n_tokens,
              llama_pos pos_min,
 diff --git a/include/llama.h b/include/llama.h
-index 994f3d5e4..dfe6474bd 100644
+index 0fb9795cd..34cf1ebd7 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1022,6 +1022,35 @@ extern "C" {
+@@ -1024,6 +1024,35 @@ extern "C" {
                        uint8_t * dst,
                        size_t   size);
  
@@ -547,10 +549,10 @@ index 994f3d5e4..dfe6474bd 100644
  
      //
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c78f7e90d..d71dbc34e 100644
+index 85e7e23e3..7eede234b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3953,9 +3953,26 @@ public:
+@@ -4120,9 +4120,26 @@ public:
      }
  
      void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
@@ -580,7 +582,7 @@ index c78f7e90d..d71dbc34e 100644
      }
  
      size_t n_bytes() override {
-@@ -3970,17 +3987,40 @@ private:
+@@ -4137,17 +4154,40 @@ private:
  
  class llama_io_read_file : public llama_io_read_i {
  public:
@@ -625,7 +627,7 @@ index c78f7e90d..d71dbc34e 100644
      }
  
      size_t n_bytes() override {
-@@ -3990,6 +4030,7 @@ public:
+@@ -4157,6 +4197,7 @@ public:
  private:
      llama_file * file;
      size_t size_read = 0;
@@ -633,7 +635,7 @@ index c78f7e90d..d71dbc34e 100644
      std::vector<uint8_t> temp_buffer;
  };
  
-@@ -4522,6 +4563,68 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
+@@ -4689,6 +4730,68 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
      }
  }
  
@@ -702,7 +704,7 @@ index c78f7e90d..d71dbc34e 100644
  bool llama_context::state_seq_device_supported(llama_seq_id seq_id, llama_state_seq_flags flags) {
      try {
          llama_io_write_device_check io;
-@@ -5833,6 +5936,24 @@ size_t llama_state_seq_set_data_device(llama_context * ctx, const uint8_t * src,
+@@ -6017,6 +6120,24 @@ size_t llama_state_seq_set_data_device(llama_context * ctx, const uint8_t * src,
      return ctx->state_seq_set_data_device(seq_id, src, size, flags, device);
  }
  
@@ -727,7 +729,7 @@ index c78f7e90d..d71dbc34e 100644
  size_t llama_state_seq_device_to_host(const void * device, const uint8_t * meta, size_t meta_size, uint8_t * dst, size_t size) {
      if (device == nullptr || dst == nullptr || size == 0) {
          return 0;
-@@ -5878,6 +5999,67 @@ size_t llama_state_seq_device_to_host(const void * device, const uint8_t * meta,
+@@ -6062,6 +6183,67 @@ size_t llama_state_seq_device_to_host(const void * device, const uint8_t * meta,
      return pos == size ? size : 0;
  }
  
@@ -796,7 +798,7 @@ index c78f7e90d..d71dbc34e 100644
      delete (llama_memory_buffers *) device;
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index f2fe5fb91..42babb356 100644
+index f7185694b..77d7b65c9 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -197,6 +197,8 @@ struct llama_context {
@@ -809,7 +811,7 @@ index f2fe5fb91..42babb356 100644
      size_t state_seq_set_data_device(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, const void * device);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d4494db80..a62afe663 100644
+index d78a42b6c..1941406d6 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1264,7 +1264,11 @@ private:
@@ -825,7 +827,7 @@ index d4494db80..a62afe663 100644
              }
          }
  
-@@ -3063,7 +3067,8 @@ private:
+@@ -3071,7 +3075,8 @@ private:
              const int64_t n_tokens = ckpt->get_n_tokens();
              const size_t before   = ckpt->device_size();
              const int64_t t_start = ggml_time_us();
@@ -835,7 +837,7 @@ index d4494db80..a62afe663 100644
              const size_t after = ckpt->device_size();
  
              {
-@@ -3072,18 +3077,18 @@ private:
+@@ -3080,18 +3085,18 @@ private:
              }
  
              if (ok) {
@@ -859,7 +861,7 @@ index d4494db80..a62afe663 100644
              return;
          }
          if (ckpt_evict_thread.joinable()) {
-@@ -3094,8 +3099,9 @@ private:
+@@ -3102,8 +3107,9 @@ private:
              ckpt_evict_stop = false;
          }
          ckpt_evict_thread = std::thread([this]() { ckpt_evict_loop(); });
@@ -871,7 +873,7 @@ index d4494db80..a62afe663 100644
      }
  
      void ckpt_evict_stop_thread() {
-@@ -3213,8 +3219,8 @@ private:
+@@ -3221,8 +3227,8 @@ private:
  
          if (projected + need_bytes <= limit) {
              if (n_queued > 0) {
@@ -882,7 +884,7 @@ index d4494db80..a62afe663 100644
              }
              return true;
          }
-@@ -3291,9 +3297,7 @@ private:
+@@ -3299,9 +3305,7 @@ private:
          // the per-device budget is exceeded the oldest checkpoints are moved
          // back to host memory on the background eviction thread.
          bool ckpt_on_device = params_base.cache_ckpt_device &&
@@ -893,7 +895,7 @@ index d4494db80..a62afe663 100644
  
          size_t ckpt_need_bytes = 0;
          if (ckpt_on_device) {
-@@ -3325,7 +3329,8 @@ private:
+@@ -3333,7 +3337,8 @@ private:
                  ckpt_need_bytes += llama_state_seq_get_size_ext(ctx_dft, slot.id, host_flags);
              }
  
@@ -903,7 +905,7 @@ index d4494db80..a62afe663 100644
              auto ckpt_fits = [&]() {
                  const size_t avail = llama_get_memory_available();
                  if (avail == 0) {
-@@ -3333,7 +3338,26 @@ private:
+@@ -3341,7 +3346,26 @@ private:
                  }
                  const size_t reserve = std::max<size_t>(256ull * 1024 * 1024, avail / 4);
                  const size_t allowed = avail > reserve ? avail - reserve : 0;
@@ -931,7 +933,7 @@ index d4494db80..a62afe663 100644
              };
  
              while (!ckpt_fits() && !slot.prompt.checkpoints.empty()) {
-@@ -3431,8 +3455,27 @@ private:
+@@ -3439,8 +3463,27 @@ private:
              ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
              ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
              ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
@@ -962,7 +964,7 @@ index d4494db80..a62afe663 100644
          }
          ofs.flush();
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 2d3213cd4..6cdf365f3 100644
+index 2d87f33e2..4ffafb445 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -8,6 +8,7 @@
@@ -1380,10 +1382,10 @@ index 2d3213cd4..6cdf365f3 100644
      }
  
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 1ea956989..90b6b9b64 100644
+index 3c2d387d6..1f306777f 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
-@@ -127,6 +127,15 @@ struct server_prompt_cache_disk {
+@@ -130,6 +130,15 @@ struct server_prompt_cache_disk {
      // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
      bool save(const server_prompt_cache_state & state);
  
@@ -1399,3 +1401,6 @@ index 1ea956989..90b6b9b64 100644
      // loads the saved prompt that shares the longest prefix with the tokens
      // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
      // n_tokens_max: longer saved prompts are skipped
+-- 
+2.56.1
+

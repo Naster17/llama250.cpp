@@ -1,7 +1,7 @@
-From 3cc59f52c8db371f88f0af5c96257b8d413891e0 Mon Sep 17 00:00:00 2001
+From 454fe3291fe9b802bd2b834c8860bedf0f3da632 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:45:37 +0100
-Subject: [PATCH 08/20] kv-cache: support the SWA cache types with DeepSeek
+Subject: [PATCH 08/28] kv-cache: support the SWA cache types with DeepSeek
  V4.1
 
 The V4.1 graph casts the compressed KV to the type of the raw window, so

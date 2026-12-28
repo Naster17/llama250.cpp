@@ -1,7 +1,7 @@
-From 0749353a67bd6dd9f0822b87fbccea0b5b24afd9 Mon Sep 17 00:00:00 2001
+From 3431f83af9dbaeff3fbde5f110e7e7954a64d635 Mon Sep 17 00:00:00 2001
 From: Andrew Johnson <andrew.johnson@arjohnsonau.com>
 Date: Sat, 12 Dec 2026 00:29:45 +0800
-Subject: [PATCH 12/20] vulkan : write unpinned async uploads directly into
+Subject: [PATCH 12/28] vulkan : write unpinned async uploads directly into
  host-visible buffers
 
 set_tensor_2d_async copied unpinned host data through a staging buffer and a GPU copy, even when the destination buffer is host-visible (ReBAR). Use ggml_vk_buffer_write_2d for that case, as the sync set_tensor path does. Other buffers keep the staging path.
@@ -12,10 +12,10 @@ Assisted-by: Claude Opus 5.5
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 6f0140c3d..1fe4b5400 100644
+index 6fa580e3f..c860a999e 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -17633,7 +17633,10 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+@@ -17664,7 +17664,10 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
  
      bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
  

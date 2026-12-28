@@ -1,7 +1,7 @@
-From 3e0d1544be117d0a2ef6d197bddaf94005380bd9 Mon Sep 17 00:00:00 2001
+From c595b79d09e6448a9e81fcfe3e08cfe52034b042 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 00:51:01 +0100
-Subject: [PATCH 15/20] qwen4exp : cache hot PLE rows in RAM and upload
+Subject: [PATCH 15/28] qwen4exp : cache hot PLE rows in RAM and upload
  dequantized embeddings
 
 Port of upstream PR #33976: host-dequantize lazy-mmap PLE rows, add an optional 4-way hot-row RAM cache, and upload the PLE input directly as F32 to avoid a cross-backend get_rows split. Disabled with LLAMA_QWEN4_PLE_CACHE=0.
@@ -41,7 +41,7 @@ index 8a27c7af2..fa70a6632 100644
  
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe38..11d31ca2b 100644
+index 847174643..191721be0 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,8 +4,12 @@
@@ -55,9 +55,9 @@ index 3a653fe38..11d31ca2b 100644
 +#include <memory>
 +#include <mutex>
  
- // bad metadata must be catchable: GGML_ASSERT aborts the whole process
- static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -1615,28 +1619,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ // BF16 activations: the hc residual, the hc mixers and the blocks run in the activation type
+ // the gates and the state of the gated delta net, the QSA selection and PLE run in F32
+@@ -1661,28 +1665,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -163,7 +163,7 @@ index 3a653fe38..11d31ca2b 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1660,7 +1738,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1706,7 +1784,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      const int64_t eos      = hparams.ple_eos_token_id;
      const int64_t n_prev   = n_gram - 1;
  
@@ -173,7 +173,7 @@ index 3a653fe38..11d31ca2b 100644
  
      for (int64_t i = 0; i < n_tokens; ++i) {
          // the preceding tokens would be ambiguous, see get_prev_tokens()
-@@ -1688,7 +1767,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1734,7 +1813,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          // an EOS in the window resets everything at or before it
          // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
          // the EOS of the token itself does not cut its own context, as in the reference
@@ -183,7 +183,7 @@ index 3a653fe38..11d31ca2b 100644
          ctx[0] = tok_of(i);
          bool cut = false;
          for (int64_t s = 1; s < n_gram; ++s) {
-@@ -1712,16 +1792,94 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1758,16 +1838,94 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
      }
  
@@ -284,7 +284,7 @@ index 3a653fe38..11d31ca2b 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1768,9 +1926,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1819,9 +1977,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
          const llama_memory_hybrid_idx_context * mctx_hyb) {
      const int64_t n_heads = hparams.ple_n_heads;

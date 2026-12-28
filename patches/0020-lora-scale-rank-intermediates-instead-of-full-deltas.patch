@@ -1,7 +1,7 @@
-From 7201f11f51a56373f0dfb4449674f42776157afc Mon Sep 17 00:00:00 2001
+From dc0dd69655715ba25d86992e1c46c067768c12c9 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Mon, 21 Dec 2026 19:50:18 +0100
-Subject: [PATCH 20/20] lora : scale rank intermediates instead of full deltas
+Subject: [PATCH 20/28] lora : scale rank intermediates instead of full deltas
 
 - build_lora_mm, build_lora_mm_id and embedding LoRA now apply the
   scalar adapter scale to the small [rank, ...] intermediate before the
@@ -15,10 +15,10 @@ Subject: [PATCH 20/20] lora : scale rank intermediates instead of full deltas
  1 file changed, 18 insertions(+), 15 deletions(-)
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 21967fd74..8dc46a972 100644
+index eaaa29fa5..5870e950f 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1938,12 +1938,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+@@ -1998,12 +1998,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
          const float adapter_scale = lora.second;
          const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
  
@@ -37,7 +37,7 @@ index 21967fd74..8dc46a972 100644
          res = ggml_add(ctx0, res, ab_cur);
      }
  
-@@ -2030,13 +2031,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2100,13 +2101,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
          const float rank  = (float) lw->b->ne[0];
          const float scale = alpha ? lora.second * alpha / rank : lora.second;
  
@@ -57,7 +57,7 @@ index 21967fd74..8dc46a972 100644
          res = ggml_add(ctx0, res, ab_cur);
      }
  
-@@ -2956,10 +2957,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+@@ -3046,10 +3047,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
              const float adapter_scale = lora.second;
              const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
  

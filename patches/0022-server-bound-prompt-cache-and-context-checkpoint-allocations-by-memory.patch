@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 94d825bae42c3c4c7c2c7ccdfd95f8ef5fc7ac3d Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Fri, 25 Dec 2026 20:35:00 +0100
-Subject: [PATCH 22/22] server : bound prompt cache and context checkpoint allocations by memory
+Subject: [PATCH 22/28] server : bound prompt cache and context checkpoint
+ allocations by memory
 
 - refuse prompt cache states in RAM and on disk larger than half of the
   available memory, and disk files larger than the disk limit, before
@@ -21,13 +22,13 @@ Subject: [PATCH 22/22] server : bound prompt cache and context checkpoint alloca
   without allocation.
 
 Assisted-by: deepseek-v4.1-flash-free
-
 ---
- tools/server/server-context.cpp    | 59 +++++++++++++++++++++++++++++++-------
- tools/server/server-slot-sched.cpp | 27 +++++++++++++++++
+ tools/server/server-context.cpp    | 59 +++++++++++++++++++++++++-----
+ tools/server/server-slot-sched.cpp | 27 ++++++++++++++
  2 files changed, 76 insertions(+), 10 deletions(-)
+
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0300e7465..d4494db80 100644
+index 44d16009d..d78a42b6c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -38,6 +38,7 @@
@@ -38,7 +39,7 @@ index 0300e7465..d4494db80 100644
  
  // fix problem with std::min and std::max
  #if defined(_WIN32)
-@@ -3294,21 +3295,22 @@ private:
+@@ -3302,21 +3303,22 @@ private:
              params_base.cache_disk_path.empty() &&
              params_base.slot_save_path.empty();
  
@@ -67,7 +68,7 @@ index 0300e7465..d4494db80 100644
                      SLT_WRN(slot, "failed to make room in device checkpoint limit (%d MiB), keeping context checkpoint in host memory\n",
                              params_base.cache_ckpt_device_mib);
                      ckpt_on_device = false;
-@@ -3316,13 +3318,50 @@ private:
+@@ -3324,13 +3326,50 @@ private:
              }
          }
  
@@ -123,7 +124,7 @@ index 0300e7465..d4494db80 100644
          slot.prompt.checkpoints.push_back(std::move(ckpt));
  
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 4c5b980d8..2d3213cd4 100644
+index 60f104481..2d87f33e2 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -5,6 +5,7 @@
@@ -183,3 +184,4 @@ index 4c5b980d8..2d3213cd4 100644
          const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 -- 
 2.56.1
+

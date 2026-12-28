@@ -1,7 +1,7 @@
-From cbe3c3c66dd6440c0d7ec933c55a62410339ddfc Mon Sep 17 00:00:00 2001
+From 97a385d27d8d2e722f5766f2063d19690a2c6cb5 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Thu, 17 Dec 2026 03:29:02 +0100
-Subject: [PATCH 01/20] rpc : fix async graph lifetime and internal op
+Subject: [PATCH 01/28] rpc : fix async graph lifetime and internal op
  serialization
 
 Keep cached and uncached graph metadata and pairwise allreduce contexts

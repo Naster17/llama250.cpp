@@ -1,7 +1,7 @@
-From f4868fafcd83d67fdcac7c8f15df4c5097c27e0b Mon Sep 17 00:00:00 2001
+From ae7cde0779ee29cdf97cf301787b1a0fbdca4b8d Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sat, 26 Dec 2026 00:33:46 +0100
-Subject: [PATCH 25/25] server : write checkpoint payloads directly and defer
+Subject: [PATCH 25/28] server : write checkpoint payloads directly and defer
  full cache saves
 
 - write device and disk checkpoint payloads at the destination offset instead of materializing them in /tmp and copying again
@@ -21,10 +21,10 @@ Assisted-by: deepseek-v4.1-flash-free
  7 files changed, 530 insertions(+), 267 deletions(-)
 
 diff --git a/common/common.cpp b/common/common.cpp
-index 13c0d77f7..86875c812 100644
+index 52fae5566..cb762e9ca 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2996,8 +2996,20 @@ static std::shared_ptr<void> common_prompt_checkpoint_make_device_state(void * d
+@@ -3075,8 +3075,20 @@ static std::shared_ptr<void> common_prompt_checkpoint_make_device_state(void * d
  
  static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
  
@@ -46,7 +46,7 @@ index 13c0d77f7..86875c812 100644
          std::error_code ec;
          const bool removed = std::filesystem::remove(path, ec);
          if (ec) {
-@@ -3019,24 +3031,71 @@ static std::string common_prompt_checkpoint_disk_path(const std::string & direct
+@@ -3098,24 +3110,71 @@ static std::string common_prompt_checkpoint_disk_path(const std::string & direct
      return (std::filesystem::path(directory) / ("ckpt-" + std::to_string(pid) + "-" + std::to_string(id) + suffix)).string();
  }
  
@@ -130,7 +130,7 @@ index 13c0d77f7..86875c812 100644
  }
  
  static void common_prompt_checkpoint_mark_device(uint64_t & device_order) {
-@@ -3285,134 +3344,88 @@ bool common_prompt_checkpoint::spill_to_disk(const std::string & directory) {
+@@ -3364,134 +3423,88 @@ bool common_prompt_checkpoint::spill_to_disk(const std::string & directory) {
      return true;
  }
  
@@ -314,7 +314,7 @@ index 13c0d77f7..86875c812 100644
  }
  
  void common_prompt_checkpoint::update_pos(
-@@ -3578,13 +3591,14 @@ bool common_prompt_checkpoint::load_tgt(
+@@ -3657,13 +3670,14 @@ bool common_prompt_checkpoint::load_tgt(
      }
      if (disk) {
          const int64_t t_start = ggml_time_us();
@@ -333,7 +333,7 @@ index 13c0d77f7..86875c812 100644
          return true;
      }
  
-@@ -3621,13 +3635,14 @@ bool common_prompt_checkpoint::load_dft(
+@@ -3700,13 +3714,14 @@ bool common_prompt_checkpoint::load_dft(
      }
      if (disk) {
          const int64_t t_start = ggml_time_us();
@@ -353,10 +353,10 @@ index 13c0d77f7..86875c812 100644
      }
  
 diff --git a/common/common.h b/common/common.h
-index 9aaf86ddb..6bc0e5369 100644
+index d19af9daa..834b7995e 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -1421,9 +1421,21 @@ struct common_no_init_allocator : std::allocator<T> {
+@@ -1424,9 +1424,21 @@ struct common_no_init_allocator : std::allocator<T> {
  // sequence state data, filled by llama_state_seq_get_data_ext()
  using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
  
@@ -378,7 +378,7 @@ index 9aaf86ddb..6bc0e5369 100644
      ~common_checkpoint_disk_file();
  };
  
-@@ -1481,9 +1493,9 @@ struct common_prompt_checkpoint {
+@@ -1484,9 +1496,9 @@ struct common_prompt_checkpoint {
      // freeing the device buffers; returns false if a payload could not be written
      bool spill_to_disk(const std::string & directory);
  
@@ -392,10 +392,10 @@ index 9aaf86ddb..6bc0e5369 100644
      void update_pos(
              int64_t n_tokens,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 674c8f4d4..0e48de49d 100644
+index 9430ec1b3..51ec4b2d7 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2807,39 +2807,52 @@ bool llama_model::evict_rows(const ggml_tensor * t, const int32_t * rows, size_t
+@@ -2808,39 +2808,52 @@ bool llama_model::evict_rows(const ggml_tensor * t, const int32_t * rows, size_t
          return false;
      }
  
@@ -475,7 +475,7 @@ index 674c8f4d4..0e48de49d 100644
  }
  
 diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
-index 10c6ffbd3..34543666e 100644
+index 445d5957f..c35582a03 100644
 --- a/tests/test-server-component.cpp
 +++ b/tests/test-server-component.cpp
 @@ -564,6 +564,60 @@ static void test_server_prompt_cache_disk(testing & t) {
@@ -539,7 +539,7 @@ index 10c6ffbd3..34543666e 100644
  static void test_server_tokens(testing & t) {
      t.test("basic",         test_server_tokens_basic);
      t.test("pos",           test_server_tokens_pos);
-@@ -1928,6 +1982,7 @@ int main(int argc, char ** argv) {
+@@ -1978,6 +2032,7 @@ int main(int argc, char ** argv) {
      t.test("server_tokens",                   test_server_tokens);
      t.test("server_slot_sched",               test_server_slot_sched);
      t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
@@ -548,7 +548,7 @@ index 10c6ffbd3..34543666e 100644
      t.test("sse",                             test_sse);
      t.test("json_helpers",                    test_json_helpers);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index ccbb91ec9..2d37f66e2 100644
+index dee00f715..bb889da5c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -426,6 +426,7 @@ struct server_slot {
@@ -618,7 +618,7 @@ index ccbb91ec9..2d37f66e2 100644
              }
          }
  
-@@ -3542,50 +3555,77 @@ private:
+@@ -3550,50 +3563,77 @@ private:
          if (slot.prompt.checkpoints.empty()) {
              return true;
          }
@@ -722,7 +722,7 @@ index ccbb91ec9..2d37f66e2 100644
                  count, (float) n_written / 1024 / 1024, filepath.c_str());
          return true;
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 154e545e1..613a8b3d1 100644
+index 18ac1e67d..3e476fadb 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -15,6 +15,10 @@
@@ -1144,10 +1144,10 @@ index 154e545e1..613a8b3d1 100644
              }
              checkpoints.push_back(std::move(ckpt));
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 0fe83c4c4..af8d2ab64 100644
+index dcdbdb5b6..3cd17861f 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
-@@ -129,7 +129,10 @@ struct server_prompt_cache_disk {
+@@ -132,7 +132,10 @@ struct server_prompt_cache_disk {
      bool save(const server_prompt_cache_state & state);
  
      // streams the live context state directly to disk without a full host buffer

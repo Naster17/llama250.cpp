@@ -1,8 +1,8 @@
-From 682c9fb814f17038d1e76c003ee4081dfc192652 Mon Sep 17 00:00:00 2001
+From 3f06f05ea357683cf09629ba7b503145ffa29168 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Fri, 25 Dec 2026 22:44:56 +0100
-Subject: [PATCH 24/24] server : autosave prompts, drain shutdown gracefully and
- smooth disk cache I/O
+Subject: [PATCH 24/28] server : autosave prompts, drain shutdown gracefully
+ and smooth disk cache I/O
 
 - add --cache-disk-autosave: write idle slot states to the disk prompt
   cache as soon as all slots are idle instead of waiting for shutdown;
@@ -22,31 +22,31 @@ Subject: [PATCH 24/24] server : autosave prompts, drain shutdown gracefully and
 
 Assisted-by: deepseek-v4.1-flash-free
 ---
- common/arg.cpp                     |  38 ++++++++++
- common/common.cpp                  |  73 ++++++++++++++++--
- common/common.h                    |   5 ++
+ common/arg.cpp                     |  38 ++++++++
+ common/common.cpp                  |  73 ++++++++++++--
+ common/common.h                    |   5 +
  include/llama.h                    |   2 +
- src/llama-context.cpp              |  21 +++++-
- src/llama-mmap.cpp                 |  34 +++++++++
+ src/llama-context.cpp              |  21 +++-
+ src/llama-mmap.cpp                 |  34 +++++++
  src/llama-mmap.h                   |   6 ++
- src/llama-model-loader.cpp         |  14 ++++
+ src/llama-model-loader.cpp         |  14 +++
  src/llama-model-loader.h           |   1 +
- src/llama-model.cpp                |  10 +++
- tests/test-server-component.cpp    |  35 +++++++++
- tools/server/server-context.cpp    | 149 ++++++++++++++++++++++++++++++++++---
+ src/llama-model.cpp                |  10 ++
+ tests/test-server-component.cpp    |  35 +++++++
+ tools/server/server-context.cpp    | 149 ++++++++++++++++++++++++++---
  tools/server/server-context.h      |   5 +-
- tools/server/server-queue.cpp      |  62 ++++++++++++++-
- tools/server/server-queue.h        |  21 ++++++
- tools/server/server-slot-sched.cpp | 106 +++++++++++++++++++++-----
+ tools/server/server-queue.cpp      |  62 +++++++++++-
+ tools/server/server-queue.h        |  21 ++++
+ tools/server/server-slot-sched.cpp | 106 ++++++++++++++++----
  tools/server/server-slot-sched.h   |   3 +-
- tools/server/server.cpp            |  10 ++-
+ tools/server/server.cpp            |  10 +-
  18 files changed, 545 insertions(+), 50 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 50b82bd5e..8659a078a 100644
+index b8a597658..6984517a8 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1827,6 +1827,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1830,6 +1830,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_disk_min_tokens = value;
          }
      ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -81,7 +81,7 @@ index 50b82bd5e..8659a078a 100644
      add_opt(common_arg(
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
-@@ -2869,6 +2897,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2890,6 +2918,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.lazy_tensor = value;
          }
      ).set_env("LLAMA_ARG_LAZY_TENSOR"));
@@ -99,10 +99,10 @@ index 50b82bd5e..8659a078a 100644
          {"--lazy-evict"},
          "drop the page cache of lazy token embedding rows after each ubatch",
 diff --git a/common/common.cpp b/common/common.cpp
-index 51d016215..13c0d77f7 100644
+index a5eae9503..52fae5566 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2239,6 +2239,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2316,6 +2316,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.lazy_mode = params.lazy_mode;
      mparams.lazy_tensor = params.lazy_tensor.empty() ? nullptr : params.lazy_tensor.c_str();
      mparams.lazy_evict  = params.lazy_evict;
@@ -110,7 +110,7 @@ index 51d016215..13c0d77f7 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -2998,7 +2999,12 @@ static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
+@@ -3077,7 +3078,12 @@ static std::atomic<uint64_t> common_prompt_checkpoint_device_order{1};
  common_checkpoint_disk_file::~common_checkpoint_disk_file() {
      if (!path.empty()) {
          std::error_code ec;
@@ -124,7 +124,7 @@ index 51d016215..13c0d77f7 100644
      }
  }
  
-@@ -3046,6 +3052,11 @@ size_t common_prompt_checkpoint::size() const {
+@@ -3125,6 +3131,11 @@ size_t common_prompt_checkpoint::size() const {
      return size_tgt + size_dft + data_spec.size();
  }
  
@@ -136,7 +136,7 @@ index 51d016215..13c0d77f7 100644
  size_t common_prompt_checkpoint::tgt_size() const {
      std::lock_guard<std::mutex> lock(*state_mutex);
      return data_tgt_dev ? data_tgt_dev_size : data_tgt_disk ? data_tgt_disk->size : data_tgt.size();
-@@ -3225,13 +3236,17 @@ bool common_prompt_checkpoint::spill_to_disk(const std::string & directory) {
+@@ -3304,13 +3315,17 @@ bool common_prompt_checkpoint::spill_to_disk(const std::string & directory) {
          auto file = std::make_shared<common_checkpoint_disk_file>();
          file->path = common_prompt_checkpoint_disk_path(directory, suffix);
          file->size = size;
@@ -154,7 +154,7 @@ index 51d016215..13c0d77f7 100644
          out = std::move(file);
          return true;
      };
-@@ -3290,7 +3305,15 @@ bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
+@@ -3369,7 +3384,15 @@ bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
          }
      }
      if (disk) {
@@ -171,7 +171,7 @@ index 51d016215..13c0d77f7 100644
      }
  
      // device snapshot: materialize to a temporary file in small slices, then append it
-@@ -3310,15 +3333,22 @@ bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
+@@ -3389,15 +3412,22 @@ bool common_prompt_checkpoint::write_tgt(std::ostream & os) const {
          std::lock_guard<std::mutex> lock(*state_mutex);
          size = data_tgt_dev_size;
      }
@@ -195,7 +195,7 @@ index 51d016215..13c0d77f7 100644
  }
  
  bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
-@@ -3341,7 +3371,15 @@ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
+@@ -3420,7 +3450,15 @@ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
          }
      }
      if (disk) {
@@ -212,7 +212,7 @@ index 51d016215..13c0d77f7 100644
      }
      static std::atomic<uint64_t> temp_id{1};
      std::error_code ec;
-@@ -3359,15 +3397,22 @@ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
+@@ -3438,15 +3476,22 @@ bool common_prompt_checkpoint::write_dft(std::ostream & os) const {
          std::lock_guard<std::mutex> lock(*state_mutex);
          size = data_dft_dev_size;
      }
@@ -236,7 +236,7 @@ index 51d016215..13c0d77f7 100644
  }
  
  void common_prompt_checkpoint::update_pos(
-@@ -3532,8 +3577,15 @@ bool common_prompt_checkpoint::load_tgt(
+@@ -3611,8 +3656,15 @@ bool common_prompt_checkpoint::load_tgt(
          }
      }
      if (disk) {
@@ -253,7 +253,7 @@ index 51d016215..13c0d77f7 100644
      }
  
      std::lock_guard<std::mutex> lock(*device_mutex);
-@@ -3568,8 +3620,15 @@ bool common_prompt_checkpoint::load_dft(
+@@ -3647,8 +3699,15 @@ bool common_prompt_checkpoint::load_dft(
          }
      }
      if (disk) {
@@ -271,7 +271,7 @@ index 51d016215..13c0d77f7 100644
  
      std::lock_guard<std::mutex> lock(*device_mutex);
 diff --git a/common/common.h b/common/common.h
-index 42d1fc486..9aaf86ddb 100644
+index 4bfc04adf..d19af9daa 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -526,6 +526,7 @@ struct common_params {
@@ -282,7 +282,7 @@ index 42d1fc486..9aaf86ddb 100644
  
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
-@@ -700,6 +701,9 @@ struct common_params {
+@@ -703,6 +704,9 @@ struct common_params {
      std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
      int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
@@ -292,7 +292,7 @@ index 42d1fc486..9aaf86ddb 100644
  
      // llama-connect params
      bool        server_connect      = false;
-@@ -1457,6 +1461,7 @@ struct common_prompt_checkpoint {
+@@ -1460,6 +1464,7 @@ struct common_prompt_checkpoint {
      std::vector<uint8_t> data_spec;
  
      size_t size() const;
@@ -301,7 +301,7 @@ index 42d1fc486..9aaf86ddb 100644
      size_t dft_size() const;
      size_t device_size() const;
 diff --git a/include/llama.h b/include/llama.h
-index dfe6474bd..976ebaafb 100644
+index 34cf1ebd7..5b3b39197 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -344,6 +344,8 @@ extern "C" {
@@ -314,10 +314,10 @@ index dfe6474bd..976ebaafb 100644
          int32_t main_gpu;
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d71dbc34e..dad7f38e9 100644
+index 7eede234b..b4b85d4a4 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -4569,6 +4569,7 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char *
+@@ -4736,6 +4736,7 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char *
      }
  
      try {
@@ -325,7 +325,7 @@ index d71dbc34e..dad7f38e9 100644
          std::unique_ptr<llama_file> file;
          if (offset == 0) {
              file = std::make_unique<llama_file>(filepath, "wb");
-@@ -4581,9 +4582,13 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char *
+@@ -4748,9 +4749,13 @@ size_t llama_context::state_seq_get_data_file(llama_seq_id seq_id, const char *
          io.write(&io_magic, sizeof(io_magic));
          io.write(&seq_id, sizeof(seq_id));
          state_seq_write_data(io, seq_id, flags);
@@ -341,7 +341,7 @@ index d71dbc34e..dad7f38e9 100644
          return 0;
      }
  }
-@@ -4594,6 +4599,7 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char *
+@@ -4761,6 +4766,7 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char *
      }
  
      std::unique_ptr<llama_io_read_i> io;
@@ -349,7 +349,7 @@ index d71dbc34e..dad7f38e9 100644
      try {
          llama_file file(filepath, "rb");
          if (offset > file.size() || size > file.size() - offset) {
-@@ -4615,12 +4621,15 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char *
+@@ -4782,12 +4788,15 @@ size_t llama_context::state_seq_set_data_file(llama_seq_id seq_id, const char *
          if (n != size) {
              throw std::runtime_error("sequence state size mismatch");
          }
@@ -366,7 +366,7 @@ index d71dbc34e..dad7f38e9 100644
          return 0;
      }
  }
-@@ -6010,6 +6019,7 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
+@@ -6194,6 +6203,7 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
      }
  
      try {
@@ -374,7 +374,7 @@ index d71dbc34e..dad7f38e9 100644
          std::unique_ptr<llama_file> file;
          if (offset == 0) {
              file = std::make_unique<llama_file>(filepath, "wb");
-@@ -6053,9 +6063,12 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
+@@ -6237,9 +6247,12 @@ size_t llama_state_seq_device_to_file(const void * device, const uint8_t * meta,
              }
              pos += chunk.size;
          }
@@ -530,10 +530,10 @@ index e8d887fb7..8a69129bc 100644
      // handle TENSOR_READ_LAZY
      // use case: keep PLE / engrams embd tensors on disk, read them on demand
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index dac589d1b..674c8f4d4 100644
+index 329cdd37f..9430ec1b3 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2100,6 +2100,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2101,6 +2101,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          ggml_backend_dev_memory(cpu_dev, &free, &total);
          prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
      }
@@ -549,7 +549,7 @@ index dac589d1b..674c8f4d4 100644
      ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
      pimpl->mappings.reserve(ml.mappings.size());
  
-@@ -3433,6 +3442,7 @@ llama_model_params llama_model_default_params() {
+@@ -3436,6 +3445,7 @@ llama_model_params llama_model_default_params() {
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
          /*.lazy_tensor                 =*/ nullptr,
          /*.lazy_evict                  =*/ false,
@@ -558,10 +558,10 @@ index dac589d1b..674c8f4d4 100644
          /*.tensor_split                =*/ nullptr,
          /*.progress_callback           =*/ nullptr,
 diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
-index e14f414f8..10c6ffbd3 100644
+index e0464eeca..445d5957f 100644
 --- a/tests/test-server-component.cpp
 +++ b/tests/test-server-component.cpp
-@@ -1088,6 +1088,40 @@ static void test_server_queue_deferred_order(testing & t) {
+@@ -1138,6 +1138,40 @@ static void test_server_queue_deferred_order(testing & t) {
      t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
  }
  
@@ -602,7 +602,7 @@ index e14f414f8..10c6ffbd3 100644
  //
  // server_decision_escape_special_tokens
  //
-@@ -1903,6 +1937,7 @@ int main(int argc, char ** argv) {
+@@ -1953,6 +1987,7 @@ int main(int argc, char ** argv) {
      t.test("server_pipe",                     test_server_pipe);
      t.test("server_response_terminate",       test_server_response_terminate);
      t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
@@ -611,7 +611,7 @@ index e14f414f8..10c6ffbd3 100644
      t.test("rerank_template",                 test_rerank_template);
      t.test("decision_class_scores",           test_decision_class_scores);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a62afe663..ccbb91ec9 100644
+index 1941406d6..dee00f715 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -422,6 +422,11 @@ struct server_slot {
@@ -704,7 +704,7 @@ index a62afe663..ccbb91ec9 100644
              }
          }
  
-@@ -1879,10 +1927,33 @@ private:
+@@ -1886,10 +1934,33 @@ private:
          queue_tasks.on_update_slots([this]() {
              update_slots();
          });
@@ -738,7 +738,7 @@ index a62afe663..ccbb91ec9 100644
          metrics.init();
  
          if (params_base.cache_idle_slots) {
-@@ -2139,6 +2210,8 @@ private:
+@@ -2146,6 +2217,8 @@ private:
                  if (slot.prompt_save(*prompt_cache)) {
                      SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                      prompt_cache->update();
@@ -747,7 +747,7 @@ index a62afe663..ccbb91ec9 100644
                  }
  
                  if (params_base.kv_unified) {
-@@ -2155,7 +2228,10 @@ private:
+@@ -2162,7 +2235,10 @@ private:
  
          const int64_t t_start = ggml_time_us();
  
@@ -759,7 +759,7 @@ index a62afe663..ccbb91ec9 100644
  
          const auto lora = get_task_lora(task);
  
-@@ -3050,6 +3126,7 @@ private:
+@@ -3058,6 +3134,7 @@ private:
      }
  
      void ckpt_evict_loop() {
@@ -767,7 +767,7 @@ index a62afe663..ccbb91ec9 100644
          while (true) {
              std::shared_ptr<common_prompt_checkpoint> ckpt;
              {
-@@ -3066,20 +3143,46 @@ private:
+@@ -3074,20 +3151,46 @@ private:
  
              const int64_t n_tokens = ckpt->get_n_tokens();
              const size_t before   = ckpt->device_size();
@@ -818,7 +818,7 @@ index a62afe663..ccbb91ec9 100644
              } else {
                  SRV_WRN("failed to move context checkpoint to %s (n_tokens = %" PRId64 ", %.3f MiB still in device)\n",
                          to_disk ? "disk" : "host memory", n_tokens, (float) after / 1024 / 1024);
-@@ -3637,6 +3740,17 @@ private:
+@@ -3645,6 +3748,17 @@ private:
              return false;
          }
  
@@ -836,7 +836,7 @@ index a62afe663..ccbb91ec9 100644
          switch (task.type) {
              case SERVER_TASK_TYPE_COMPLETION:
              case SERVER_TASK_TYPE_INFILL:
-@@ -3908,6 +4022,9 @@ private:
+@@ -3916,6 +4030,9 @@ private:
  
                      const int64_t t_end = ggml_time_us();
                      const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -846,7 +846,7 @@ index a62afe663..ccbb91ec9 100644
  
                      auto res = std::make_unique<server_task_result_slot_save_load>();
                      res->id       = task.id;
-@@ -3977,6 +4094,9 @@ private:
+@@ -3985,6 +4102,9 @@ private:
  
                      const int64_t t_end = ggml_time_us();
                      const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -856,7 +856,7 @@ index a62afe663..ccbb91ec9 100644
  
                      auto res = std::make_unique<server_task_result_slot_save_load>();
                      res->id       = task.id;
-@@ -4221,6 +4341,7 @@ private:
+@@ -4229,6 +4349,7 @@ private:
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
  
@@ -864,7 +864,7 @@ index a62afe663..ccbb91ec9 100644
                  metrics_flush_idle();
  
                  return; // skip further processing
-@@ -5984,6 +6105,10 @@ void server_context::terminate() {
+@@ -5992,6 +6113,10 @@ void server_context::terminate() {
      impl->queue_results.terminate();
  }
  
@@ -1052,7 +1052,7 @@ index 2e3f628b9..b450eccdc 100644
      // for example: register order cb0, cb1, cb2
      // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 6cdf365f3..154e545e1 100644
+index 4ffafb445..18ac1e67d 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -139,6 +139,13 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
@@ -1350,10 +1350,10 @@ index 6cdf365f3..154e545e1 100644
  
      return true;
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 90b6b9b64..0fe83c4c4 100644
+index 1f306777f..dcdbdb5b6 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
-@@ -84,8 +84,9 @@ struct server_prompt_cache_state {
+@@ -87,8 +87,9 @@ struct server_prompt_cache_state {
      size_t size() const {
          size_t res = data.size();
  
@@ -1385,6 +1385,6 @@ index 0a0c5ce4a..aafa1a614 100644
      };
  
      // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
-
 -- 
 2.56.1
+

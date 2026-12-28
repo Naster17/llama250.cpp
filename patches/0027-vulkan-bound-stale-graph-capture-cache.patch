@@ -1,7 +1,7 @@
-From a25d5305422d6282067f7224c785f1b129bccafd Mon Sep 17 00:00:00 2001
+From 8c5bae053ee7308c9ad1c4f7041158fef6ecca5c Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 27 Dec 2026 01:35:15 +0100
-Subject: [PATCH 27/27] vulkan : bound stale graph capture cache
+Subject: [PATCH 27/28] vulkan : bound stale graph capture cache
 
 - lower VK_MAX_CACHED_GRAPHS from 256 to 128
 - evict cached graph captures not used for more than 512 graph lookups during graph cleanup, freeing their command and descriptor pools
@@ -13,10 +13,10 @@ Assisted-by: deepseek-v4.1-flash-free
  1 file changed, 14 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index a37a467f0..03a10c44b 100644
+index fea503fdc..8ee1052c3 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -17173,6 +17173,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+@@ -17204,6 +17204,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
  // Drop a graph's capture. Its last replay may still be running, so the pools are freed after the next synchronize.
  static constexpr size_t VK_MAX_RETIRED_GRAPHS = 16;
  static constexpr size_t VK_MAX_GRAPH_CONTEXTS = 256;
@@ -24,7 +24,7 @@ index a37a467f0..03a10c44b 100644
  
  static void ggml_vk_graph_free_retired(ggml_backend_vk_context * ctx) {
      for (auto & r : ctx->vk_graphs_retired) {
-@@ -17219,6 +17220,18 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
+@@ -17250,6 +17251,18 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
  
      ctx->tensor_ctxs.clear();
  
@@ -43,7 +43,7 @@ index a37a467f0..03a10c44b 100644
      // all of this context's submissions have completed, so its dropped captures can be freed and none of its graphs is in flight
      ggml_vk_graph_free_retired(ctx);
      for (auto & [key, graph] : ctx->vk_graphs) {
-@@ -18772,7 +18785,7 @@ static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
+@@ -18803,7 +18816,7 @@ static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
  
  // Limits the cache when graphs keep appearing at new addresses. It must hold all graphs of one computation, or every lookup misses.
  // Each scheduler split is a graph, and with MoE experts on the CPU there is about one Vulkan split per layer.

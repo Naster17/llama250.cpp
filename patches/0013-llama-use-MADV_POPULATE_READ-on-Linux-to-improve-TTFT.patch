@@ -1,16 +1,16 @@
-From 2c251be297c9914d7bf22567d3b92280435c4c22 Mon Sep 17 00:00:00 2001
+From affe7473b5a493b2a25e084d4368c5927dab937a Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sat, 19 Dec 2026 22:03:16 +0100
-Subject: [PATCH 13/20] llama : use MADV_POPULATE_READ on Linux to improve TTFT
+Subject: [PATCH 13/28] llama : use MADV_POPULATE_READ on Linux to improve TTFT
 
 Use MADV_POPULATE_READ for host-mapped model ranges instead of MAP_POPULATE when ranges fit in available memory (10% margin). Implements upstream PR #34869 by Sanmai.
 ---
  src/llama-mmap.cpp        | 142 ++++++++++++++++++++++++++++++++++++--
  src/llama-mmap.h          |   6 ++
  src/llama-model.cpp       |  40 +++++++++++
- src/llama-moe-cache.cpp   |  88 +----------------------
+ src/llama-moe-cache.cpp   |  92 ++----------------------
  tests/test-llama-mmap.cpp |  53 ++++++++++++++
- 5 files changed, 239 insertions(+), 90 deletions(-)
+ 5 files changed, 241 insertions(+), 92 deletions(-)
 
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
 index 5f158b6af..032140c6f 100644
@@ -252,10 +252,10 @@ index 6f2645ead..faf39f228 100644
 +// memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 +size_t llama_mem_available();
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4f680d45a..9ee815175 100644
+index d37bf9eca..3fb4a8e6b 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1880,6 +1880,36 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+@@ -1881,6 +1881,36 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
      prec_policy.load(ml, *this);
  }
  
@@ -292,7 +292,7 @@ index 4f680d45a..9ee815175 100644
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
-@@ -2079,6 +2109,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2080,6 +2110,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      //     across disjoint ranges of a file (see get_mapping_ranges)
      pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
  
@@ -302,7 +302,7 @@ index 4f680d45a..9ee815175 100644
      for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
          ggml_backend_buffer_type_t buft = ctx_key.buft;
          ggml_context * ctx = ctx_ptr.get();
-@@ -2130,6 +2163,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2131,6 +2164,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                          throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                      }
                      bufs.emplace_back(buf);
@@ -313,7 +313,7 @@ index 4f680d45a..9ee815175 100644
                  }
              }
          } else {
-@@ -2222,6 +2259,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2223,6 +2260,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -324,7 +324,7 @@ index 4f680d45a..9ee815175 100644
          for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
              pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 20d6ce013..f1c6a18e5 100644
+index 70dc34981..25361e488 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -20,9 +20,7 @@
@@ -345,7 +345,7 @@ index 20d6ce013..f1c6a18e5 100644
  #include <unistd.h>
  #elif defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
-@@ -449,85 +446,6 @@ static ggml_tensor * llama_moe_cache_copy_graph(ggml_context * ctx, ggml_tensor
+@@ -503,86 +500,7 @@ static ggml_tensor * llama_moe_cache_copy_graph(ggml_context * ctx, ggml_tensor
      return res;
  }
  
@@ -428,10 +428,21 @@ index 20d6ce013..f1c6a18e5 100644
 -#endif
 -}
 -
- // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+-// reads host experts from the mmap'd model files with uncached I/O into a ring of pinned slots, and uploads each slot as soon as its read is done
++// reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
  // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
  struct moe_cache_reader {
-@@ -1578,7 +1496,7 @@ struct llama_moe_cache::impl {
+     struct range {
+@@ -1482,7 +1400,7 @@ struct llama_moe_cache::impl {
+         };
+         bool host_fallback = false;
+         // the RAM before the host tier: its pinned memory may count only as it fills (see the direct I/O check)
+-        const size_t mem_start = host_size > 0 && !no_alloc ? llama_moe_cache_mem_available() : 0;
++        const size_t mem_start = host_size > 0 && !no_alloc ? llama_mem_available() : 0;
+ 
+         // the budget is split among the devices with host experts like the layers, by the tensor split or by default by free memory
+         const float * tensor_split = model.tensor_split();
+@@ -1778,7 +1696,7 @@ struct llama_moe_cache::impl {
                      experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
                  }
              }
@@ -440,7 +451,7 @@ index 20d6ce013..f1c6a18e5 100644
              size_t newly_pinned = 0;
              for (const auto & [reg, experts] : reg_experts) {
                  newly_pinned += pins.pin(model, reg, experts, mappings);
-@@ -1604,7 +1522,7 @@ struct llama_moe_cache::impl {
+@@ -1804,7 +1722,7 @@ struct llama_moe_cache::impl {
              }
              if (mapped > 0) {
                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
@@ -449,7 +460,7 @@ index 20d6ce013..f1c6a18e5 100644
                  size_t mem_avail = mem_after;
                  if (mem_after > 0) {
                      // on Windows WDDM, cudaHostRegister defers locking pages until first GPU use
-@@ -3344,7 +3262,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+@@ -3786,7 +3704,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
  }
  
  size_t llama_get_memory_available() {
@@ -457,7 +468,7 @@ index 20d6ce013..f1c6a18e5 100644
 +    return llama_mem_available();
  }
  
- uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
+ size_t llama_model_moe_cache_host_experts_size(const llama_model * model) {
 diff --git a/tests/test-llama-mmap.cpp b/tests/test-llama-mmap.cpp
 index 06f0be188..68243acd8 100644
 --- a/tests/test-llama-mmap.cpp

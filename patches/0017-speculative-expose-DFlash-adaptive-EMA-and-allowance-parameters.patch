@@ -1,7 +1,7 @@
-From 48f6896d8edc5d59d3efe1844a22d5e0be316df5 Mon Sep 17 00:00:00 2001
+From e07b3c390a91672573e6ab029c09a6de296e11fe Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sun, 20 Dec 2026 06:24:07 +0100
-Subject: [PATCH 17/20] speculative : expose DFlash adaptive EMA and allowance
+Subject: [PATCH 17/28] speculative : expose DFlash adaptive EMA and allowance
  parameters
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 17/20] speculative : expose DFlash adaptive EMA and allowance
  1 file changed, 21 insertions(+), 4 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 80ebf75ac..43d0925f3 100644
+index aa5ac7527..b0f04dd3c 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1021,6 +1021,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {

@@ -1,7 +1,7 @@
-From 34a941d0b739ef9ba7ce8b24ea425e76fef0ba3e Mon Sep 17 00:00:00 2001
+From 4687f31d616064521f95f30771271df413a35a28 Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Mon, 21 Dec 2026 02:22:33 +0100
-Subject: [PATCH 18/20] speculative : use uniform DFlash draft block length
+Subject: [PATCH 18/28] speculative : use uniform DFlash draft block length
  across parallel sequences
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 18/20] speculative : use uniform DFlash draft block length
  1 file changed, 65 insertions(+), 17 deletions(-)
 
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 43d0925f3..fcf64387d 100644
+index b0f04dd3c..26a676276 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1222,6 +1222,25 @@ protected:

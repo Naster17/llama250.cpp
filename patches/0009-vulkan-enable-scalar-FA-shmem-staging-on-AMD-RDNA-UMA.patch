@@ -1,7 +1,7 @@
-From e2eb2ca9691e9e0c5e1e2bd89f0b452fbb68066c Mon Sep 17 00:00:00 2001
+From aca8dba9e8bc484d39f7a0af7d18f8dc06cb012e Mon Sep 17 00:00:00 2001
 From: Naster17 <naster17.dev@gmail.com>
 Date: Sat, 19 Dec 2026 21:17:36 +0100
-Subject: [PATCH 09/20] vulkan : enable scalar FA shmem staging on AMD RDNA UMA
+Subject: [PATCH 09/28] vulkan : enable scalar FA shmem staging on AMD RDNA UMA
 
 Stage K/V tiles in shared memory in the scalar flash attention path on AMD RDNA UMA devices. Since #19625 this path was gated to NVIDIA, leaving AMD RDNA without staging.
 
@@ -13,7 +13,7 @@ Assisted-by: pi
  1 file changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index c496faa0b..ca7eb0e06 100644
+index 7da064c36..138bf4966 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -1377,7 +1377,15 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,

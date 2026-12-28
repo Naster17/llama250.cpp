@@ -1,7 +1,7 @@
-From 007db3c0f34f1707a9c5b136bceb1c16ee44ad93 Mon Sep 17 00:00:00 2001
+From 94a1e45f84f25b42d6031a70673079d0ae7ef6c9 Mon Sep 17 00:00:00 2001
 From: Pascal <admin@serveurperso.com>
 Date: Fri, 18 Dec 2026 23:23:31 +0100
-Subject: [PATCH 07/20] kv-cache: simplify the SWA cache types
+Subject: [PATCH 07/28] kv-cache: simplify the SWA cache types
 
 Resolve the default SWA types once in llama_init_from_model() and check
 the block size of each layer against the type of its own cache. This
@@ -17,8 +17,7 @@ The DSA iSWA cache (dots3note, hy-v4-flash) now uses the SWA types.
 Add a test over all the architectures and update the docs.
 ---
  common/arg.cpp                    | 16 ++++----
- common/common.cpp                 |  4 +-
- common/common.h                   |  5 ++-
+ common/common.h                   |  6 +--
  examples/training/finetune.cpp    |  2 +
  include/llama.h                   |  5 ++-
  src/llama-context.cpp             | 63 +++++++++++++++++--------------
@@ -38,13 +37,13 @@ Add a test over all the architectures and update the docs.
  tools/cli/README.md               |  2 +
  tools/completion/README.md        |  2 +
  tools/server/README.md            |  2 +
- 22 files changed, 139 insertions(+), 130 deletions(-)
+ 21 files changed, 137 insertions(+), 129 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index ca3d5272c..9ff0a7ae6 100644
+index 7f141d81f..2d7ed7bcb 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2578,25 +2578,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2599,25 +2599,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      add_opt(common_arg(
          {"--cache-type-k-swa"}, "TYPE",
          string_format(
@@ -78,37 +77,23 @@ index ca3d5272c..9ff0a7ae6 100644
          }
      ).set_env("LLAMA_ARG_CACHE_TYPE_V_SWA"));
      add_opt(common_arg(
-diff --git a/common/common.cpp b/common/common.cpp
-index 5b10f9423..569009577 100644
---- a/common/common.cpp
-+++ b/common/common.cpp
-@@ -2310,8 +2310,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
-     cparams.swa_full          = params.swa_full;
-     cparams.kv_unified        = params.kv_unified;
- 
--    cparams.type_k = params.cache_type_k;
--    cparams.type_v = params.cache_type_v;
-+    cparams.type_k     = params.cache_type_k;
-+    cparams.type_v     = params.cache_type_v;
-     cparams.type_k_swa = params.cache_type_k_swa;
-     cparams.type_v_swa = params.cache_type_v_swa;
- 
 diff --git a/common/common.h b/common/common.h
-index 1ca5c044e..5a3d4a128 100644
+index 1558c8796..1997a0e87 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -627,8 +627,9 @@ struct common_params {
+@@ -627,9 +627,9 @@ struct common_params {
  
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 -    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // inherit cache_type_k
 -    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // inherit cache_type_v
-+
+-    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
++    ggml_type act_type        = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 +    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for the K of the SWA layers, COUNT = same as cache_type_k
 +    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for the V of the SWA layers, COUNT = same as cache_type_v
  
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+     size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files
 diff --git a/examples/training/finetune.cpp b/examples/training/finetune.cpp
 index 44b284391..fa87f8c01 100644
 --- a/examples/training/finetune.cpp
@@ -123,26 +108,28 @@ index 44b284391..fa87f8c01 100644
      llama_backend_init();
      llama_numa_init(params.numa);
 diff --git a/include/llama.h b/include/llama.h
-index 2d0bd336a..5edd5dc15 100644
+index 47268c11b..894121217 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -406,8 +406,9 @@ extern "C" {
+@@ -406,10 +406,11 @@ extern "C" {
  
-         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
-         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
+         enum ggml_type type_k;     // data type for K cache [EXPERIMENTAL]
+         enum ggml_type type_v;     // data type for V cache [EXPERIMENTAL]
 -        enum ggml_type type_k_swa; // separate SWA K cache type, GGML_TYPE_COUNT inherits type_k [EXPERIMENTAL]
 -        enum ggml_type type_v_swa; // separate SWA V cache type, GGML_TYPE_COUNT inherits type_v [EXPERIMENTAL]
-+
+         enum ggml_type type_act;   // data type for activations: GGML_TYPE_F32, or GGML_TYPE_BF16 where the model and the devices support it (else F32) [EXPERIMENTAL]
+ 
 +        enum ggml_type type_k_swa; // data type for K cache of the SWA layers, GGML_TYPE_COUNT = same as type_k [EXPERIMENTAL]
 +        enum ggml_type type_v_swa; // data type for V cache of the SWA layers, GGML_TYPE_COUNT = same as type_v [EXPERIMENTAL]
- 
++
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+         size_t moe_cache_host_size; // host RAM tier in bytes between the device cache and the model files, 0 = disabled [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 1b2000d8f..d2c06babd 100644
+index 873ff5e34..057f66276 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -681,8 +681,7 @@ llama_context::llama_context(
+@@ -687,8 +687,7 @@ llama_context::llama_context(
          sched_reserve();
  
          if (!cparams.flash_attn) {
@@ -152,7 +139,7 @@ index 1b2000d8f..d2c06babd 100644
                  throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
              }
          }
-@@ -5219,21 +5218,32 @@ llama_context * llama_init_from_model(
+@@ -5398,21 +5397,32 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -195,7 +182,7 @@ index 1b2000d8f..d2c06babd 100644
      // Direct cache consumers do not use the shared attention scaling helpers.
      if (fp8_cache && (model->hparams.is_mla() ||
              model->arch == LLM_ARCH_DEEPSEEK32 ||
-@@ -5273,8 +5283,7 @@ llama_context * llama_init_from_model(
+@@ -5452,8 +5462,7 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -205,7 +192,7 @@ index 1b2000d8f..d2c06babd 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-@@ -5285,23 +5294,21 @@ llama_context * llama_init_from_model(
+@@ -5464,23 +5473,21 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -338,10 +325,10 @@ index 21ab352e8..6ba77536a 100644
  
      // note: the SWA cache is always padded to 256 for performance
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index cf4c24352..4f680d45a 100644
+index cdfa7594b..d37bf9eca 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3108,52 +3108,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3109,52 +3109,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -567,39 +554,39 @@ index b4fc978d8..22f1ce9dc 100644
  
      // a probe that expects the context to be refused should not report it as an error
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 8627ef378..1699f6c8b 100644
+index 19c5bc94f..edba6a3bc 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
-@@ -52,6 +52,8 @@
- | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
+@@ -53,6 +53,8 @@
  | `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
  | `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+ | `--act-type TYPE` | activation data type, bf16 is used only where the model and the devices support it, else f32<br/>allowed values: f32, bf16<br/>(default: f32)<br/>(env: LLAMA_ARG_ACT_TYPE) |
 +| `--cache-type-k-swa TYPE` | KV cache data type for K of the SWA layers, ignored by models without a separate SWA cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-k)<br/>(env: LLAMA_ARG_CACHE_TYPE_K_SWA) |
 +| `--cache-type-v-swa TYPE` | KV cache data type for V of the SWA layers, ignored by models without a separate SWA cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-v)<br/>(env: LLAMA_ARG_CACHE_TYPE_V_SWA) |
  | `-np, --parallel N` | number of parallel sequences to decode (default: 1)<br/>(env: LLAMA_ARG_N_PARALLEL) |
  | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
-index 3fc8b9777..7c23846aa 100644
+index fe4bde389..bb81f790c 100644
 --- a/tools/completion/README.md
 +++ b/tools/completion/README.md
-@@ -135,6 +135,8 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
- | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
+@@ -136,6 +136,8 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
  | `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
  | `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+ | `--act-type TYPE` | activation data type, bf16 is used only where the model and the devices support it, else f32<br/>allowed values: f32, bf16<br/>(default: f32)<br/>(env: LLAMA_ARG_ACT_TYPE) |
 +| `--cache-type-k-swa TYPE` | KV cache data type for K of the SWA layers, ignored by models without a separate SWA cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-k)<br/>(env: LLAMA_ARG_CACHE_TYPE_K_SWA) |
 +| `--cache-type-v-swa TYPE` | KV cache data type for V of the SWA layers, ignored by models without a separate SWA cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-v)<br/>(env: LLAMA_ARG_CACHE_TYPE_V_SWA) |
  | `-np, --parallel N` | number of parallel sequences to decode (default: 1)<br/>(env: LLAMA_ARG_N_PARALLEL) |
  | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
  | `-lm, --load-mode MODE` | model loading mode (default: auto)<br/>- auto: mmap, unless a device does not support it<br/>- none: no special loading mode<br/>- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)<br/>- mlock: force system to keep model in RAM rather than swapping or compressing<br/>- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing<br/>- dio: use DirectIO if available<br/><br/>(env: LLAMA_ARG_LOAD_MODE) |
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 95b3dc42e..1ff70007d 100644
+index 69c79e131..45cdbed96 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
-@@ -70,6 +70,8 @@ For the full list of features, please refer to [server's changelog](https://gith
- | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
+@@ -71,6 +71,8 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
  | `-ctv, --cache-type-v TYPE` | KV cache data type for V<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_V) |
+ | `--act-type TYPE` | activation data type, bf16 is used only where the model and the devices support it, else f32<br/>allowed values: f32, bf16<br/>(default: f32)<br/>(env: LLAMA_ARG_ACT_TYPE) |
 +| `--cache-type-k-swa TYPE` | KV cache data type for K of the SWA layers, ignored by models without a separate SWA cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-k)<br/>(env: LLAMA_ARG_CACHE_TYPE_K_SWA) |
 +| `--cache-type-v-swa TYPE` | KV cache data type for V of the SWA layers, ignored by models without a separate SWA cache<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: same as --cache-type-v)<br/>(env: LLAMA_ARG_CACHE_TYPE_V_SWA) |
  | `--rpc SERVERS` | comma-separated list of RPC servers (host:port)<br/>(env: LLAMA_ARG_RPC) |
