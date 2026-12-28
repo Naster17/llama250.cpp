@@ -422,11 +422,10 @@ struct server_slot {
 
     server_prompt prompt;
 
-    // last prompt state written by --cache-disk-autosave, to avoid writing it again
+    // last prompt state checked by --cache-disk-autosave, to avoid checking it again
     server_tokens::prompt_hash autosave_hash{};
     size_t autosave_n_tokens = 0;
     bool   autosave_valid    = false;
-    bool   autosave_deferred = false;
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
@@ -1265,13 +1264,11 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     // saves idle slot states to the disk cache without waiting for shutdown
-    // full states are large: save after a token growth step, or once the slot stays idle long enough
+    // save_from_context decides whether a full write is worth it
     void autosave_prompt_cache() {
         if (!params_base.cache_disk_autosave || !prompt_cache || !prompt_cache->disk) {
             return;
         }
-
-        static constexpr int64_t CACHE_DISK_AUTOSAVE_IDLE_US = 5 * 60 * 1000 * 1000LL;
 
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
@@ -1286,29 +1283,21 @@ private:
             }
 
             const auto hash = slot.prompt.tokens.get_hash();
-            bool force = false;
             if (slot.autosave_valid && slot.autosave_n_tokens == n_tokens &&
                 memcmp(slot.autosave_hash.data(), hash.data(), hash.size()) == 0) {
-                if (!slot.autosave_deferred || slot.t_last_used < 0 ||
-                    ggml_time_us() - slot.t_last_used < CACHE_DISK_AUTOSAVE_IDLE_US) {
-                    continue;
-                }
-                force = true;
+                continue;
             }
 
             const int64_t t_start = ggml_time_us();
             bool skipped = false;
-            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, force, &skipped);
-            slot.autosave_hash    = hash;
+            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, false, &skipped);
+            slot.autosave_hash     = hash;
             slot.autosave_n_tokens = n_tokens;
-            slot.autosave_valid   = true;
-            slot.autosave_deferred = ok && skipped;
+            slot.autosave_valid    = true;
             if (ok && !skipped) {
                 SLT_INF(slot, "autosaved prompt to disk cache, n_tokens = %zu, %.2f ms\n",
                         n_tokens, (ggml_time_us() - t_start) / 1000.0);
-            } else if (ok) {
-                SLT_INF(slot, "autosave deferred to disk cache, n_tokens = %zu\n", n_tokens);
-            } else {
+            } else if (!ok) {
                 SLT_WRN(slot, "autosave to disk cache failed, n_tokens = %zu\n", n_tokens);
             }
         }
@@ -1329,7 +1318,7 @@ private:
             const bool saved = slot.prompt_save(*prompt_cache);
             if (!saved && prompt_cache->disk) {
                 // stream large live states directly to disk without a host copy
-                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, true);
+                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
             }
         }
 
@@ -1878,8 +1867,9 @@ private:
                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
+                prompt_cache->disk->min_tokens       = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->save_step_tokens = params_base.cache_disk_save_step;
+                prompt_cache->disk->lora             = params_base.lora_adapters;
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -2210,8 +2200,28 @@ private:
         }
     }
 
+    // saves a slot state to the RAM cache, or to the disk cache when the state does not fit
+    // true when the latest state is now in the RAM cache, on disk, or covered by a longer saved prompt
+    bool save_slot_to_cache(server_slot & slot) {
+        if (!prompt_cache || slot.prompt.tokens.empty()) {
+            return false;
+        }
+        if (slot.prompt_save(*prompt_cache)) {
+            prompt_cache->update();
+            return true;
+        }
+        if (prompt_cache->disk) {
+            bool skipped = false;
+            bool covered = false;
+            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, false, &skipped, &covered);
+            return ok && (!skipped || covered);
+        }
+        return false;
+    }
+
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
+    // force_clear frees the cells even when the state is not saved, for a restore that needs the room
+    void cache_idle_slots(int32_t id_slot_keep = -1, bool force_clear = false) {
         if (!params_base.cache_idle_slots) {
             return;
         }
@@ -2220,16 +2230,16 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                const bool saved = save_slot_to_cache(slot);
+                if (saved) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
-                } else if (prompt_cache->disk) {
-                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
                 }
 
-                if (params_base.kv_unified) {
+                if (params_base.kv_unified && (saved || force_clear)) {
                     // [TAG_IDLE_SLOT_CLEAR]
                     slot.prompt_clear();
+                } else if (params_base.kv_unified) {
+                    SLT_TRC(slot, "%s", "keeping idle slot cells, state is not saved yet\n");
                 }
             }
         }
@@ -2252,14 +2262,43 @@ private:
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+            if (params_base.kv_unified) {
+                if (params_base.cache_idle_slots) {
+                    cache_idle_slots(slot.id, true);
 
-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+                    SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        slot.prompt_clear();
+                    }
+                } else {
+                    // lazy idle slots: free unshared idle slots one by one until the restore fits
+                    bool cleared = false;
+                    while (true) {
+                        server_slot * victim = nullptr;
+                        for (auto & other : slots) {
+                            if (other.id == slot.id || other.is_processing() || other.prompt.tokens.empty() || other.shares_cells) {
+                                continue;
+                            }
+                            if (!victim || other.t_last_used < victim->t_last_used) {
+                                victim = &other;
+                            }
+                        }
+                        if (!victim) {
+                            break;
+                        }
+                        SLT_INF(*victim, "evicting idle slot with %zu tokens to make room for prompt restore\n", victim->prompt.tokens.size());
+                        save_slot_to_cache(*victim);
+                        victim->prompt_clear();
+                        cleared = true;
+                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                            break;
+                        }
+                        slot.prompt_clear();
+                    }
+                    if (cleared) {
+                        SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+                    }
                 }
             }
         }
@@ -2270,35 +2309,31 @@ private:
     }
 
     // return true if at least one slot has been cleared
-    // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
-    //       - move slot to level 2 cache instead of removing?
-    //       - instead of purging, try to store and resume later?
     bool try_clear_idle_slots() {
-        bool res = false;
-
         if (!params_base.kv_unified) {
-            return res;
+            return false;
         }
 
+        server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
-
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (!victim || slot.t_last_used < victim->t_last_used) {
+                victim = &slot;
             }
         }
+        if (!victim) {
+            return false;
+        }
 
-        return res;
+        SRV_WRN("purging slot %d with %zu tokens\n", victim->id, victim->prompt.tokens.size());
+
+        // keep a useful snapshot before freeing the cells; the save policy decides whether writing is worth it
+        save_slot_to_cache(*victim);
+        victim->prompt_clear();
+
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {

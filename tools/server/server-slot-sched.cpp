@@ -110,8 +110,9 @@ struct server_cache_disk_checkpoint {
 };
 static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
 
-// a full prompt state can be several GiB; do not rewrite it for a small token growth
+// full prompt states can be several GiB: bound both lost work and write amplification
 static constexpr size_t CACHE_DISK_SAVE_MIN_STEP_TOKENS = 8192;
+static constexpr size_t CACHE_DISK_SAVE_MAX_AUTO_STEP_TOKENS = 32768;
 
 static std::string make_name(const std::string & compat, const server_tokens::prompt_hash & hash) {
     static const char hex[] = "0123456789abcdef";
@@ -365,7 +366,77 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     return res;
 }
 
-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+bool server_prompt_cache_disk::skip_save(const server_tokens & tokens, const std::string & name, bool force, bool * skipped, bool * covered) {
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->name == name) {
+            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
+            if (skipped) {
+                *skipped = true;
+            }
+            if (covered) {
+                *covered = true;
+            }
+            touch(it);
+            return true;
+        }
+    }
+
+    // a longer saved prompt with this prompt as a prefix can restore the same tokens without writing
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const size_t n_cur = it->tokens.size();
+        if (n_cur < tokens.size()) {
+            continue;
+        }
+        if (tokens.get_common_prefix(it->tokens) == tokens.size()) {
+            stats.n_skips_covered++;
+            if (skipped) {
+                *skipped = true;
+            }
+            if (covered) {
+                *covered = true;
+            }
+            SRV_TRC(" - prompt is covered by saved prompt '%s' (%zu >= %zu tokens), skipping\n",
+                    it->name.c_str(), n_cur, tokens.size());
+            touch(it);
+            return true;
+        }
+    }
+
+    if (force) {
+        return false;
+    }
+
+    size_t best_prefix = 0;
+    for (const auto & entry : entries) {
+        const size_t n_cur = entry.tokens.size();
+        if (n_cur == 0 || n_cur > tokens.size()) {
+            continue;
+        }
+        if (tokens.get_common_prefix(entry.tokens) == n_cur) {
+            best_prefix = std::max(best_prefix, n_cur);
+        }
+    }
+    const size_t step = save_step(tokens.size());
+    if (tokens.size() - best_prefix < step) {
+        stats.n_skips_step++;
+        if (skipped) {
+            *skipped = true;
+        }
+        SRV_TRC(" - prompt on disk is recent enough, '%s' (saved %zu, new %zu tokens, step %zu), skipping\n",
+                dir.string().c_str(), best_prefix, tokens.size(), step);
+        return true;
+    }
+
+    return false;
+}
+
+bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, bool force, bool * skipped, bool * covered) {
+    if (skipped) {
+        *skipped = false;
+    }
+    if (covered) {
+        *covered = false;
+    }
     const auto & tokens = state.prompt.tokens;
 
     if (tokens.empty() || state.data.main.empty()) {
@@ -380,8 +451,19 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
-    const auto checkpoints = select_checkpoints(state.prompt);
     const std::string name = make_name(compat, tokens.get_hash());
+
+    common_file_lock lock(lock_path);
+    if (!lock.acquire()) {
+        return false;
+    }
+    refresh();
+
+    if (skip_save(tokens, name, force, skipped, covered)) {
+        return true;
+    }
+
+    const auto checkpoints = select_checkpoints(state.prompt);
 
     std::vector<char> tokens_data;
     try {
@@ -409,20 +491,6 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         SRV_WRN(" - prompt size %.3f MiB exceeds disk cache size limit %.3f MiB, skipping\n",
                 size_file / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return false;
-    }
-
-    common_file_lock lock(lock_path);
-    if (!lock.acquire()) {
-        return false;
-    }
-    refresh();
-
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->name == name) {
-            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
-            touch(it);
-            return true;
-        }
     }
 
     const int64_t t_start = ggml_time_us();
@@ -592,10 +660,21 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     return read(it, state);
 }
 
+size_t server_prompt_cache_disk::save_step(size_t n_tokens) const {
+    if (save_step_tokens > 0) {
+        return (size_t) save_step_tokens;
+    }
+    // keep write amplification bounded for long contexts, without losing more than a few minutes of prompt processing
+    return std::max(CACHE_DISK_SAVE_MIN_STEP_TOKENS, std::min(CACHE_DISK_SAVE_MAX_AUTO_STEP_TOKENS, n_tokens / 8));
+}
+
 bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
-                                                 bool force, bool * skipped) {
+                                                 bool force, bool * skipped, bool * covered) {
     if (skipped) {
         *skipped = false;
+    }
+    if (covered) {
+        *covered = false;
     }
     const auto & tokens = prompt.tokens;
     if (!ctx_tgt || tokens.empty()) {
@@ -618,33 +697,8 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
     }
     refresh();
 
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->name == name) {
-            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
-            touch(it);
-            return true;
-        }
-    }
-
-    if (!force) {
-        size_t best_prefix = 0;
-        for (const auto & entry : entries) {
-            const size_t n_cur = entry.tokens.size();
-            if (n_cur == 0 || n_cur > tokens.size()) {
-                continue;
-            }
-            if (tokens.get_common_prefix(entry.tokens) == n_cur) {
-                best_prefix = std::max(best_prefix, n_cur);
-            }
-        }
-        if (best_prefix > 0 && tokens.size() - best_prefix < CACHE_DISK_SAVE_MIN_STEP_TOKENS) {
-            if (skipped) {
-                *skipped = true;
-            }
-            SRV_INF(" - prompt on disk is recent enough, '%s' (saved %zu, new %zu tokens, step %zu), skipping\n",
-                    dir.string().c_str(), best_prefix, tokens.size(), CACHE_DISK_SAVE_MIN_STEP_TOKENS);
-            return true;
-        }
+    if (skip_save(tokens, name, force, skipped, covered)) {
+        return true;
     }
 
     const auto checkpoints = select_checkpoints(prompt);

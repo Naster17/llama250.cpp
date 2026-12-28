@@ -1828,6 +1828,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-save-step"}, "N",
+        string_format("minimum number of new tokens before a full disk prompt state is written again (default: %d, 0 = adaptive: clamp(tokens/8, 8192, 32768))", params.cache_disk_save_step),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-save-step must be non-negative");
+            }
+            params.cache_disk_save_step = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_SAVE_STEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-disk-autosave"},
         {"--no-cache-disk-autosave"},
         string_format("save idle slot states to the disk prompt cache automatically instead of waiting for shutdown (default: %s, requires --cache-disk)", params.cache_disk_autosave ? "enabled" : "disabled"),
