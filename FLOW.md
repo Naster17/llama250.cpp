@@ -1,15 +1,16 @@
 # FLOW.md — working memory, findings and ranked plan for llama250.cpp
 
-Last updated: 2026-12-26
+Last updated: 2026-12-28
 Repository: `/home/nik/Documents/llama250.cpp` (`Naster17/llama250.cpp`, remote `fork`)
-Current tested code commit: `d57920747` (`server : write checkpoint payloads directly and defer full cache saves`),
-applied on upstream `5090ef2882aa8c665218b633b840ef48afd186c0` as patch series 0001-0025.
-Check `git log --oneline -1` for the exact current docs HEAD.
-Upstream base in `patches/README.md`: `5090ef2882aa8c665218b633b840ef48afd186c0`
-Hosts: `.104` (`bc250`) and `.105` (`bc500`), both rebuilt from the patch 0027 code commit and
-reset to the final docs HEAD; binaries include patch series 0001-0027. `.104:8080` runs from
-`/home/nik/tmp/start_llama_104.sh` with log `/home/nik/tmp/llama-server-8080.log`; `.105:50052`
-runs `./build/bin/ggml-rpc-server` with log `/home/nik/tmp/ggml-rpc-server-50052.log`.
+Current tested code: upstream `df263f8d2` + patch series 0001-0028, merged into `master` at
+`f9d392907`, with docs/patches exports at `361fef9b6` (check `git log --oneline -1` for the exact
+current docs HEAD).
+Upstream base in `patches/README.md`: `df263f8d2`
+Hosts: `.104` (`bc250`) and `.105` (`bc500`), both reset to `361fef9b6` and rebuilt; binaries
+include upstream `df263f8d2` and patch series 0001-0028. `.104:8080` runs from
+`/home/nik/tmp/start_llama_104.sh` with `-c 330000 --cache-disk-max-size 16384`, log
+`/home/nik/tmp/llama-server-8080.log`; `.105:50052` runs `./build/bin/ggml-rpc-server` with log
+`/home/nik/tmp/ggml-rpc-server-50052.log`.
 
 This file is the persistent work log / memory for the BC-250 llama.cpp work. Keep it in English
 (repository artifact rule). Append new findings and measurements under "Session log"; do not erase
@@ -159,6 +160,32 @@ Hard rules:
 ---
 
 ## 2. Current repository and host state
+
+### Current state (2026-12-28)
+
+- Upstream base is `df263f8d2` (`llama_moe_cache: add disk-backed host cache (#33248)`), merged
+  by `f9d392907` (`merge: sync upstream llama.cpp df263f8d2 and preserve BC-250 patch series`).
+  Replayed patches 0001-0028 on `sync/upstream-df263f8d2`; clean `git am -3` into
+  `/tmp/opencode/verify-df263` gave `AM_RC=0`, 28 commits, code tree identical to the sync branch.
+  Exported patches 0001-0028 against `df263f8d2`; pushed `master` to `fork` at `361fef9b6`.
+- Both `.104` and `.105` reset to `361fef9b6` and rebuilt (`llama-server`; `.104` also
+  `test-server-component`, `.105` also `ggml-rpc-server`). `.104` `test-server-component`:
+  88 tests / 557 assertions / 0 failures. Local tests: `test-server-component` 88/557/0;
+  `test-arg-parser` OK; `test-llama-mmap` 7 tests / 493 assertions / 0 failures / 1 skipped.
+- `.104:8080` currently runs clean from `/home/nik/tmp/start_llama_104.sh` (PID 5924 at handoff)
+  with `-c 330000`, `--cache-disk-max-size 16384`, `--cache-disk /home/nik/.cache/llama-server-prompt-direct`,
+  `--no-cache-idle-slots`, `--cache-disk-autosave`, `--cache-ckpt-device -cvram 1024`, no
+  `--cache-ckpt-disk`. `n_ctx_slot = 330240`, `kv_unified = true`, both slots idle.
+  Disk cache after cleanup: 4 prompts + 7 other (old compat) files, 7416.227 MiB (7.2 GiB on disk),
+  limit 16384 MiB. `.105:50052` runs `ggml-rpc-server`.
+- Live `-c 330000` 300k-token test: 300000 prompt tokens in 3446.32 s (avg 87.05 t/s, health
+  mostly 0.7-2.9 ms, one 412 ms spike); autosave wrote one 2385.471 MiB state file (2,501,347,232 B)
+  in 16.39 s (145.5 MiB/s); 4-token extension reused `cache_n=300000` in 425 ms with +4 KB process
+  writes; restart restore loaded the 2385.471 MiB state in 12.027 s (198.3 MiB/s) and served the
+  prompt with `cache_n=299999`, `prompt_n=1` in 13.19 s total with +4 KB writes. Graceful stop
+  did not rewrite the state. Detailed metrics are in the 2026-12-28 session log entry below.
+- The older bullets below describe historical states up to 2026-12-25; keep them for history,
+  but use the current state above and the session log for current facts.
 
 ### Git
 
@@ -1637,6 +1664,72 @@ Key upstream issues/PRs to revisit:
   Tests updated (87 tests / 548 assertions) with step/covered/force save assertions.
 - Re-test with fixed binary: graceful shutdown after 9006-token prompt wrote only 56 KB
   (no state file rewrite), vs ~316 MB before the fix.
+
+### 2026-12-28 - patch 0028 export, upstream df263f8d2 sync, 300k test and SSD writes
+
+- Committed disk-cache write gating as `e17b42edb` (`server : gate disk prompt cache writes by
+  token growth`) and exported patch 0028 (`--cache-disk-save-step`, adaptive
+  `clamp(tokens/8, 8192, 32768)`, covered skip, gating for RAM spills/shutdown flush/autosave/live
+  streaming, lazy LRU idle-slot eviction, `step`/`covered` metrics + tests). Recorded patch 0028
+  in `FLOW.md` and `patches/README.md` (`c4a647634`) and pushed `fork`.
+- Fetched upstream `df263f8d2` (48 commits after `5090ef288`, including upstream server disk prompt
+  cache changes and `llama_moe_cache` disk-backed host cache). Replayed all 28 patches with
+  `git am -3` on `sync/upstream-df263f8d2`; resolved conflicts in 0006/0007 (kept both upstream
+  `--act-type` and `--cache-type-k/v-swa`) and 0013 (kept upstream `llama_mem_available()` call
+  site). Merged into `master` as `f9d392907`; renamed 0024 export to
+  `0024-server-autosave-prompts-drain-shutdown-and-smooth-disk-cache-io.patch`; re-exported
+  0001-0028 against `df263f8d2`; verified clean replay in `/tmp/opencode/verify-df263`
+  (`AM_RC=0`, 28 commits, code tree identical). Updated `patches/README.md` base and verification
+  (`361fef9b6`, pushed `fork`).
+- Reset `.104` and `.105` to `361fef9b6` and rebuilt (`llama-server` + `test-server-component` on
+  `.104`; `llama-server` + `ggml-rpc-server` on `.105`). Local `test-server-component` 88 tests /
+  557 assertions / 0 failures; `.104` same 88/557/0; local `test-arg-parser` OK;
+  `test-llama-mmap` 7 tests / 493 assertions / 0 failures / 1 skipped.
+- Updated `/home/nik/tmp/start_llama_104.sh`: `-c 330000` (was 400000) and
+  `--cache-disk-max-size 16384` (was 8192), other flags unchanged (Q5_K_XL + dflash,
+  `-np 2 -kvu -fa on -ctxcp 2 -cms 8192 -cram 512 --cache-prompt --no-cache-idle-slots
+  --cache-disk-autosave -cvram 1024 --shutdown-drain 15 --load-readahead 128`,
+  `--rpc 192.168.1.105:50052 -sm layer --device RPC0,Vulkan0 -ts 550,450`, no
+  `--cache-ckpt-disk`). Startup: `n_ctx_slot = 330240`, `kv_unified = true`, disk cache
+  7416.227 MiB (4 prompts + 7 old-compat files); model loaded, health 200 after ~77-79 s.
+- 300k-token test on `.104` (300000 repeated tokens, `/completion` `n_predict=1`, `temperature=0`,
+  `cache_prompt=true`, background `/tmp/monitor_104.py` 10 s samples):
+  - Prefill 300000 tokens in 3446.32 s (57m26s), average 87.05 t/s; throughput declined smoothly
+    from ~152 t/s early to ~87 t/s at 300k context. Total request 3447.27 s.
+  - During prefill, server process `write_bytes` stayed ~315 KB (from 12 KB) and the cache dir
+    was unchanged; health latency mostly 0.7-2.9 ms (one 412.1 ms spike at 17:11:19 during
+    checkpoint/state write). Monitor: MemAvailable min 957 MiB, GTT max 13.69 GB, VRAM max 511 MB,
+    inference RSS ~0.34 GB (new server startup mapping peak 5.4 GB), no OOM.
+  - At task completion, autosave wrote one 2,501,347,232 B file (2385.471 MiB: target 2104.773,
+    draft 43.457, checkpoints 236.096 = 2 x 118.048) in 16.39 s = 145.5 MiB/s. Server process
+    `write_bytes` reached 2,501,967,872 B (~2.50 GB). pswpout increased by 57,599 pages
+    (~225 MiB) during the save (page-cache pressure pushed anonymous pages to swap); disk sectors
+    grew 6,696,472 (3.27 GB) over the whole test including swap and an unrelated active `wget`
+    download.
+  - Follow-up prompt 300000 + 4 suffix tokens: `cache_n=300000`, `prompt_n=4`, 425 ms (106 ms per
+    token at 300k attention), `write_bytes` +4 KB, no cache file rewrite (step skip).
+  - Unrelated 2000-token prompt on slot 1 restored its 329 MiB state from disk in 547 ms while
+    slot 0's 300k prompt stayed live (`--no-cache-idle-slots`); exact skip touched the file mtime
+    only (+8 KB process writes). Returning to slot 0 with +1 token: `cache_n=300004`,
+    `prompt_n=1`, 216 ms, no disk writes.
+  - Graceful stop after 300k prompt did not rewrite the 2.5 GB state (shutdown log hit
+    `skip_save` exact match; second stop after restore moved 128 disk sectors / 64 KB).
+  - Restart + restore: server health after 77 s; sending the exact 300000-token prompt loaded
+    the 2385.471 MiB state from disk in 12.027 s (198.3 MiB/s) and
+    served with `cache_n=299999`, `prompt_n=1` in 13.19 s total, `write_bytes` +4 KB, no disk
+    write. This reduces the 57-minute prefill to ~13 s across restarts.
+  - Cleanup: removed 3 test cache entries (300k 2.5 GB `d044...`, 9k `956e...`, 2k `544b...`);
+    remaining user cache 7416.227 MiB. Restarted clean server (PID 5924, both slots idle).
+- SSD wear findings: idle llama-server writes ~16 KiB / 10 s; main observed writers were external:
+  `/var/log/cyan-skillfish-governor-smu.log` (~169 MB, growing, root service with `--verbose`;
+  disable verbose/truncate needs root), an interactive shell with ~69 GB lifetime `write_bytes`,
+  and an active `wget` of a Qwen4 GGUF into `/home/nik/models` during the test. Swap observed
+  225 MiB written during the 2.5 GB cache save; consider lowering `vm.swappiness` or tuning memory
+  headroom with root. No passwordless `doas`, so these host tweaks were not applied.
+- Remaining: long-term real-usage write monitoring (expected one full state per >=32768 token
+  growth at 300k context, plus no writes on small extensions or exact restores); optional cleanup
+  of 7 old-compat files (~3.2 GiB) in cache dir; governor log verbose disable + truncate; `.105`
+  disk 95% full cleanup; `fstrim -av`.
 
 ### Earlier history (compressed)
 
