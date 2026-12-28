@@ -1,0 +1,790 @@
+From e17b42edb7e057ca5c24ea2628db844cc43190c6 Mon Sep 17 00:00:00 2001
+From: Naster17 <naster17.dev@gmail.com>
+Date: Mon, 28 Dec 2026 15:54:47 +0100
+Subject: [PATCH] server : gate disk prompt cache writes by token growth
+
+- add --cache-disk-save-step with adaptive clamp(tokens/8, 8192, 32768)
+- skip full saves when a longer saved prompt already covers the state
+- apply the same skip checks to RAM cache spills, shutdown flush and live streaming
+- clear unified-KV idle slots only after a safe save and evict LRU slots lazily
+- add step and covered skip metrics and tests
+
+Assisted-by: deepseek-v4.1-flash-free
+---
+ common/arg.cpp                     |  10 ++
+ common/common.h                    |   1 +
+ tests/test-server-component.cpp    |  62 +++++++++++++
+ tools/server/README.md             |   7 +-
+ tools/server/server-common.h       |   2 +
+ tools/server/server-context.cpp    | 139 +++++++++++++++++-----------
+ tools/server/server-slot-sched.cpp | 144 ++++++++++++++++++++---------
+ tools/server/server-slot-sched.h   |  15 ++-
+ tools/server/server-task.cpp       |   4 +-
+ 9 files changed, 281 insertions(+), 103 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 8659a078a..e2ebc5808 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1827,6 +1827,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_disk_min_tokens = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--cache-disk-save-step"}, "N",
++        string_format("minimum number of new tokens before a full disk prompt state is written again (default: %d, 0 = adaptive: clamp(tokens/8, 8192, 32768))", params.cache_disk_save_step),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("cache-disk-save-step must be non-negative");
++            }
++            params.cache_disk_save_step = value;
++        }
++    ).set_env("LLAMA_ARG_CACHE_DISK_SAVE_STEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"--cache-disk-autosave"},
+         {"--no-cache-disk-autosave"},
+diff --git a/common/common.h b/common/common.h
+index 6bc0e5369..cd5ade77c 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -701,6 +701,7 @@ struct common_params {
+     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
++    int32_t cache_disk_save_step = 0;            // minimum token growth between full disk saves, 0 = adaptive
+     bool    cache_disk_autosave = false;     // save idle slot states to the disk cache without waiting for shutdown
+     int32_t cache_io_rate_mib = 0;           // throttled disk cache/checkpoint write rate in MiB/s, 0 = unlimited
+     int32_t shutdown_drain_sec = 0;          // seconds to finish in-flight requests on shutdown, 0 = immediate
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index 34543666e..203990d4e 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -264,6 +264,12 @@ static void test_server_prompt_cache_disk(testing & t) {
+     {
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+         t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
++        t.assert_equal("auto save step small", (size_t) 8192, disk.save_step(1000));
++        t.assert_equal("auto save step mid", (size_t) 16384, disk.save_step(131072));
++        t.assert_equal("auto save step cap", (size_t) 32768, disk.save_step(1000000));
++        disk.save_step_tokens = 12345;
++        t.assert_equal("fixed save step", (size_t) 12345, disk.save_step(1000000));
++        disk.save_step_tokens = 1;
+         t.assert_true("save", disk.save(state));
+         t.assert_true("save again", disk.save(state));
+         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
+@@ -273,6 +279,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+     {
+         // the files are found again after a restart
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++        disk.save_step_tokens = 1;
+         t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
+ 
+         const auto & entry = disk.get_entries().front();
+@@ -320,6 +327,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+ 
+         // another model sees the files but cannot use them
+         server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false);
++        disk.save_step_tokens = 1;
+         t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
+         t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
+         t.assert_true("other compat, size", disk.size() > 2000);
+@@ -329,6 +337,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+     {
+         // room for two files of this size
+         server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
++        disk.save_step_tokens = 1;
+         const std::string oldest = disk.get_entries().front().name;
+ 
+         t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
+@@ -341,6 +350,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+     {
+         // a broken file is removed
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++        disk.save_step_tokens = 1;
+         const auto & entry = disk.get_entries().front();
+         const fs::path path = dir / entry.name;
+         fs::resize_file(path, fs::file_size(path) - 1);
+@@ -354,6 +364,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         const fs::path path_last = dir / disk.get_entries().front().name;
+         fs::resize_file(path_last, fs::file_size(path_last) - 1);
+         server_prompt_cache_disk disk_new(dir.string(), compat, 0, false);
++        disk_new.save_step_tokens = 1;
+         t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
+     }
+ 
+@@ -361,6 +372,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+ 
+     {
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++        disk.save_step_tokens = 1;
+         t.assert_true("save before corrupting header", disk.save(state));
+         const fs::path path = dir / disk.get_entries().front().name;
+ #ifndef _WIN32
+@@ -368,6 +380,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::permissions(path, fs::perms::none);
+         if (!std::ifstream(path)) {
+             server_prompt_cache_disk unreadable(dir.string(), compat, 0, false);
++            unreadable.save_step_tokens = 1;
+             t.assert_equal("unreadable file counts towards quota", disk.size(), unreadable.size());
+             server_prompt_cache_state loaded;
+             t.assert_true("unreadable file not loaded", !disk.load(tokens, 0, 100000, loaded));
+@@ -383,6 +396,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+             file.write((const char *) sizes, sizeof(sizes));
+         }
+         server_prompt_cache_disk scanned(dir.string(), compat, 0, false);
++        scanned.save_step_tokens = 1;
+         t.assert_true("wrapped header sizes rejected during scan", scanned.get_entries().empty());
+ 
+         t.assert_true("save before corrupting checkpoint", scanned.save(state));
+@@ -419,6 +433,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         }
+ 
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++        disk.save_step_tokens = 1;
+         t.assert_true("thin, save", disk.save(st));
+ 
+         server_prompt_cache_state loaded;
+@@ -449,6 +464,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::remove_all(dir);
+         fs::create_directories(dir);
+         server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
++        disk.save_step_tokens = 1;
+         auto longer = make_cache_state(n_tok, 1, 2000);
+         longer.prompt.tokens.push_back(3);
+         t.assert_true("save replacement", disk.save(longer));
+@@ -470,6 +486,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::remove_all(dir);
+         fs::create_directories(dir);
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++        disk.save_step_tokens = 1;
+         t.assert_true("save before lock failure", disk.save(state));
+         const auto tmp = dir / (disk.get_entries().front().name + ".tmp");
+         std::ofstream(tmp) << "partial";
+@@ -478,6 +495,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::create_directory(lock);
+ 
+         server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
++        restarted.save_step_tokens = 1;
+         t.assert_true("no unlocked scan", restarted.get_entries().empty());
+         server_prompt_cache_state loaded;
+         t.assert_true("no unlocked load", !disk.load(tokens, 0, 100000, loaded));
+@@ -494,8 +512,10 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::remove_all(dir);
+         fs::create_directories(dir);
+         server_prompt_cache_disk writer(dir.string(), compat, 0, false);
++        writer.save_step_tokens = 1;
+         fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1));
+         server_prompt_cache_disk reader(dir.string(), compat, 0, false);
++        reader.save_step_tokens = 1;
+         server_prompt_cache_state loaded;
+         t.assert_true("shared, initial miss", !reader.load(tokens, 0, 100000, loaded));
+         t.assert_true("shared, write after miss", writer.save(state));
+@@ -507,6 +527,7 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::remove_all(dir);
+         fs::create_directories(dir);
+         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++        disk.save_step_tokens = 1;
+         const auto request = make_cache_state(101, 3, 1000);
+         auto longer = make_cache_state(101, 1, 1000);
+         while (longer.prompt.tokens.size() < 200) {
+@@ -533,7 +554,9 @@ static void test_server_prompt_cache_disk(testing & t) {
+         fs::create_directories(dir);
+ 
+         server_prompt_cache_disk disk_a(dir.string(), compat, 0, false);
++        disk_a.save_step_tokens = 1;
+         server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, false);
++        disk_b.save_step_tokens = 1;
+ 
+         t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
+         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
+@@ -561,6 +584,45 @@ static void test_server_prompt_cache_disk(testing & t) {
+         t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
+     }
+ 
++    {
++        fs::remove_all(dir);
++        fs::create_directories(dir);
++        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
++
++        auto first = make_cache_state(9000, 1, 1000);
++        bool skipped = false;
++        bool covered = false;
++        t.assert_true("step, first save", disk.save(first, false, &skipped, &covered));
++        t.assert_true("step, first save written", !skipped && !covered);
++        t.assert_equal("step, first file", (size_t) 1, disk.get_entries().size());
++
++        auto grown = make_cache_state(9000, 1, 1000);
++        grown.prompt.tokens.push_back(7);
++        t.assert_true("step, small growth skipped", disk.save(grown, false, &skipped, &covered));
++        t.assert_true("step, small growth flags", skipped && !covered);
++        t.assert_equal("step, small growth count", (uint64_t) 1, disk.get_stats().n_skips_step);
++        t.assert_equal("step, small growth no file", (size_t) 1, disk.get_entries().size());
++
++        auto longer = make_cache_state(9000, 1, 1000);
++        for (int i = 0; i < 8192; i++) {
++            longer.prompt.tokens.push_back(1000 + i);
++        }
++        t.assert_true("step, big growth saved", disk.save(longer, false, &skipped, &covered));
++        t.assert_true("step, big growth flags", !skipped && !covered);
++        t.assert_equal("step, prefix removed", (size_t) 1, disk.get_entries().size());
++        t.assert_equal("step, longer file", (size_t) 17192, disk.get_entries().back().tokens.size());
++
++        auto prefix = make_cache_state(9000, 1, 1000);
++        t.assert_true("covered, prefix skipped", disk.save(prefix, false, &skipped, &covered));
++        t.assert_true("covered, flags", skipped && covered);
++        t.assert_equal("covered, count", (uint64_t) 1, disk.get_stats().n_skips_covered);
++        t.assert_equal("covered, no new file", (size_t) 1, disk.get_entries().size());
++
++        t.assert_true("force, small growth saved", disk.save(grown, true, &skipped, &covered));
++        t.assert_true("force, flags", !skipped && !covered);
++        t.assert_equal("force, second file", (size_t) 2, disk.get_entries().size());
++    }
++
+     fs::remove_all(dir);
+ }
+ 
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 1ff70007d..9b0e3f262 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -173,8 +173,9 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-cdisk, --cache-disk PATH` | experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_DISK) |
+ | `--cache-disk-max-size N` | set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: -1, -1 - no limit)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX_SIZE) |
+ | `--cache-disk-min-tokens N` | minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: 1024)<br/>(env: LLAMA_ARG_CACHE_DISK_MIN_TOKENS) |
++| `--cache-disk-save-step N` | minimum number of new tokens before a full prompt state is written to the disk cache again; 0 selects adaptive clamp(tokens/8, 8192, 32768) (default: 0)<br/>(env: LLAMA_ARG_CACHE_DISK_SAVE_STEP) |
+ | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
+-| `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
++| `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when saved or when a unified KV restore needs the cells (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
+ | `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: enabled, requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
+ | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
+ | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
+@@ -367,7 +368,7 @@ With `--cache-disk PATH`, the prompts that no longer fit in the RAM cache (`--ca
+ llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 32768
+ ```
+ 
+-- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included). A server that is killed loses the prompts that were only in RAM.
++- **Saving:** a prompt is saved when the RAM cache drops it, and when the server shuts down or goes to sleep (idle slots included), but a prompt is only written when no saved file covers it and it grew by `--cache-disk-save-step` tokens since the best saved prefix; a longer saved prompt that starts with it makes the write unnecessary. This applies to both the RAM state and the live state streamed directly to disk. Set `--cache-disk-save-step 1` to write every prompt when it becomes idle or shuts down. A server that is killed loses up to that token step of work.
+ - **Loading:** a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over `--cache-disk-min-tokens` tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
+ - **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
+ - **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB. There is no limit by default.
+@@ -1336,7 +1337,7 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
+ | `llamacpp:prompt_cache_disk_load_bytes_total` | Counter | Number of bytes read from the disk prompt cache. |
+ | `llamacpp:prompt_cache_disk_load_seconds_total` | Counter | Time spent loading prompts from the disk prompt cache in seconds. |
+ | `llamacpp:prompt_cache_disk_evictions_total` | Counter | Number of files removed from the disk prompt cache to stay under `--cache-disk-max-size`. |
+-| `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (different adapters or scales), `min_tokens` (prompt too short), or `quota` (file larger than the disk cache limit). |
++| `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (different adapters or scales), `min_tokens` (prompt too short), `quota` (file larger than the disk cache limit), `step` (token growth below the save step), or `covered` (a saved longer prompt starts with this prompt). |
+ | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
+ | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
+ | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index db012dc0e..65918f0e0 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -556,6 +556,8 @@ struct server_prompt_cache_disk_stats {
+     uint64_t n_skips_lora       = 0;
+     uint64_t n_skips_min_tokens = 0;
+     uint64_t n_skips_quota      = 0;
++    uint64_t n_skips_step       = 0;
++    uint64_t n_skips_covered    = 0;
+     uint64_t size_saved   = 0; // in bytes
+     uint64_t size_loaded  = 0; // in bytes
+     uint64_t t_save       = 0; // in microseconds
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 2d37f66e2..529483d57 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -422,11 +422,10 @@ struct server_slot {
+ 
+     server_prompt prompt;
+ 
+-    // last prompt state written by --cache-disk-autosave, to avoid writing it again
++    // last prompt state checked by --cache-disk-autosave, to avoid checking it again
+     server_tokens::prompt_hash autosave_hash{};
+     size_t autosave_n_tokens = 0;
+     bool   autosave_valid    = false;
+-    bool   autosave_deferred = false;
+ 
+     // the slot waits for the task of another slot to process the start of the prompt, then copies it
+     int     id_slot_donor  = -1;
+@@ -1265,14 +1264,12 @@ private:
+     int64_t t_last_load_progress_ms = 0;
+ 
+     // saves idle slot states to the disk cache without waiting for shutdown
+-    // full states are large: save after a token growth step, or once the slot stays idle long enough
++    // save_from_context decides whether a full write is worth it
+     void autosave_prompt_cache() {
+         if (!params_base.cache_disk_autosave || !prompt_cache || !prompt_cache->disk) {
+             return;
+         }
+ 
+-        static constexpr int64_t CACHE_DISK_AUTOSAVE_IDLE_US = 5 * 60 * 1000 * 1000LL;
+-
+         for (const auto & slot : slots) {
+             if (slot.is_processing()) {
+                 return; // never compete with an active request
+@@ -1286,29 +1283,21 @@ private:
+             }
+ 
+             const auto hash = slot.prompt.tokens.get_hash();
+-            bool force = false;
+             if (slot.autosave_valid && slot.autosave_n_tokens == n_tokens &&
+                 memcmp(slot.autosave_hash.data(), hash.data(), hash.size()) == 0) {
+-                if (!slot.autosave_deferred || slot.t_last_used < 0 ||
+-                    ggml_time_us() - slot.t_last_used < CACHE_DISK_AUTOSAVE_IDLE_US) {
+-                    continue;
+-                }
+-                force = true;
++                continue;
+             }
+ 
+             const int64_t t_start = ggml_time_us();
+             bool skipped = false;
+-            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, force, &skipped);
+-            slot.autosave_hash    = hash;
++            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, false, &skipped);
++            slot.autosave_hash     = hash;
+             slot.autosave_n_tokens = n_tokens;
+-            slot.autosave_valid   = true;
+-            slot.autosave_deferred = ok && skipped;
++            slot.autosave_valid    = true;
+             if (ok && !skipped) {
+                 SLT_INF(slot, "autosaved prompt to disk cache, n_tokens = %zu, %.2f ms\n",
+                         n_tokens, (ggml_time_us() - t_start) / 1000.0);
+-            } else if (ok) {
+-                SLT_INF(slot, "autosave deferred to disk cache, n_tokens = %zu\n", n_tokens);
+-            } else {
++            } else if (!ok) {
+                 SLT_WRN(slot, "autosave to disk cache failed, n_tokens = %zu\n", n_tokens);
+             }
+         }
+@@ -1329,7 +1318,7 @@ private:
+             const bool saved = slot.prompt_save(*prompt_cache);
+             if (!saved && prompt_cache->disk) {
+                 // stream large live states directly to disk without a host copy
+-                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, true);
++                prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+             }
+         }
+ 
+@@ -1878,8 +1867,9 @@ private:
+                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+-                prompt_cache->disk->lora       = params_base.lora_adapters;
++                prompt_cache->disk->min_tokens       = params_base.cache_disk_min_tokens;
++                prompt_cache->disk->save_step_tokens = params_base.cache_disk_save_step;
++                prompt_cache->disk->lora             = params_base.lora_adapters;
+             }
+         } else {
+             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+@@ -2210,8 +2200,28 @@ private:
+         }
+     }
+ 
++    // saves a slot state to the RAM cache, or to the disk cache when the state does not fit
++    // true when the latest state is now in the RAM cache, on disk, or covered by a longer saved prompt
++    bool save_slot_to_cache(server_slot & slot) {
++        if (!prompt_cache || slot.prompt.tokens.empty()) {
++            return false;
++        }
++        if (slot.prompt_save(*prompt_cache)) {
++            prompt_cache->update();
++            return true;
++        }
++        if (prompt_cache->disk) {
++            bool skipped = false;
++            bool covered = false;
++            const bool ok = prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id, false, &skipped, &covered);
++            return ok && (!skipped || covered);
++        }
++        return false;
++    }
++
+     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
+-    void cache_idle_slots(int32_t id_slot_keep = -1) {
++    // force_clear frees the cells even when the state is not saved, for a restore that needs the room
++    void cache_idle_slots(int32_t id_slot_keep = -1, bool force_clear = false) {
+         if (!params_base.cache_idle_slots) {
+             return;
+         }
+@@ -2220,16 +2230,16 @@ private:
+             if (slot.id != id_slot_keep && !slot.is_processing()) {
+                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+ 
+-                if (slot.prompt_save(*prompt_cache)) {
++                const bool saved = save_slot_to_cache(slot);
++                if (saved) {
+                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+-                    prompt_cache->update();
+-                } else if (prompt_cache->disk) {
+-                    prompt_cache->disk->save_from_context(slot.prompt, ctx_tgt, ctx_dft, slot.id);
+                 }
+ 
+-                if (params_base.kv_unified) {
++                if (params_base.kv_unified && (saved || force_clear)) {
+                     // [TAG_IDLE_SLOT_CLEAR]
+                     slot.prompt_clear();
++                } else if (params_base.kv_unified) {
++                    SLT_TRC(slot, "%s", "keeping idle slot cells, state is not saved yet\n");
+                 }
+             }
+         }
+@@ -2252,14 +2262,43 @@ private:
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+-            // the cache entry is kept on failure, so free those slots and retry once
+-            if (params_base.kv_unified && params_base.cache_idle_slots) {
+-                cache_idle_slots(slot.id);
++            if (params_base.kv_unified) {
++                if (params_base.cache_idle_slots) {
++                    cache_idle_slots(slot.id, true);
+ 
+-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
++                    SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+-                    slot.prompt_clear();
++                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                        slot.prompt_clear();
++                    }
++                } else {
++                    // lazy idle slots: free unshared idle slots one by one until the restore fits
++                    bool cleared = false;
++                    while (true) {
++                        server_slot * victim = nullptr;
++                        for (auto & other : slots) {
++                            if (other.id == slot.id || other.is_processing() || other.prompt.tokens.empty() || other.shares_cells) {
++                                continue;
++                            }
++                            if (!victim || other.t_last_used < victim->t_last_used) {
++                                victim = &other;
++                            }
++                        }
++                        if (!victim) {
++                            break;
++                        }
++                        SLT_INF(*victim, "evicting idle slot with %zu tokens to make room for prompt restore\n", victim->prompt.tokens.size());
++                        save_slot_to_cache(*victim);
++                        victim->prompt_clear();
++                        cleared = true;
++                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                            break;
++                        }
++                        slot.prompt_clear();
++                    }
++                    if (cleared) {
++                        SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
++                    }
+                 }
+             }
+         }
+@@ -2270,35 +2309,31 @@ private:
+     }
+ 
+     // return true if at least one slot has been cleared
+-    // TODO: improve logic
+-    //       - smarter decision which slot to clear (LRU or longest prompt?)
+-    //       - move slot to level 2 cache instead of removing?
+-    //       - instead of purging, try to store and resume later?
+     bool try_clear_idle_slots() {
+-        bool res = false;
+-
+         if (!params_base.kv_unified) {
+-            return res;
++            return false;
+         }
+ 
++        server_slot * victim = nullptr;
+         for (auto & slot : slots) {
+-            if (slot.is_processing()) {
++            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                 continue;
+             }
+-
+-            if (slot.prompt.n_tokens() > 0) {
+-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+-
+-                slot.prompt_clear();
+-
+-                res = true;
+-
+-                // clear slots one by one
+-                break;
++            if (!victim || slot.t_last_used < victim->t_last_used) {
++                victim = &slot;
+             }
+         }
++        if (!victim) {
++            return false;
++        }
+ 
+-        return res;
++        SRV_WRN("purging slot %d with %zu tokens\n", victim->id, victim->prompt.tokens.size());
++
++        // keep a useful snapshot before freeing the cells; the save policy decides whether writing is worth it
++        save_slot_to_cache(*victim);
++        victim->prompt_clear();
++
++        return true;
+     }
+ 
+     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 613a8b3d1..6cba4008f 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -110,8 +110,9 @@ struct server_cache_disk_checkpoint {
+ };
+ static_assert(sizeof(server_cache_disk_checkpoint) == 40, "unexpected checkpoint header size");
+ 
+-// a full prompt state can be several GiB; do not rewrite it for a small token growth
++// full prompt states can be several GiB: bound both lost work and write amplification
+ static constexpr size_t CACHE_DISK_SAVE_MIN_STEP_TOKENS = 8192;
++static constexpr size_t CACHE_DISK_SAVE_MAX_AUTO_STEP_TOKENS = 32768;
+ 
+ static std::string make_name(const std::string & compat, const server_tokens::prompt_hash & hash) {
+     static const char hex[] = "0123456789abcdef";
+@@ -365,7 +366,77 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
+     return res;
+ }
+ 
+-bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
++bool server_prompt_cache_disk::skip_save(const server_tokens & tokens, const std::string & name, bool force, bool * skipped, bool * covered) {
++    for (auto it = entries.begin(); it != entries.end(); ++it) {
++        if (it->name == name) {
++            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
++            if (skipped) {
++                *skipped = true;
++            }
++            if (covered) {
++                *covered = true;
++            }
++            touch(it);
++            return true;
++        }
++    }
++
++    // a longer saved prompt with this prompt as a prefix can restore the same tokens without writing
++    for (auto it = entries.begin(); it != entries.end(); ++it) {
++        const size_t n_cur = it->tokens.size();
++        if (n_cur < tokens.size()) {
++            continue;
++        }
++        if (tokens.get_common_prefix(it->tokens) == tokens.size()) {
++            stats.n_skips_covered++;
++            if (skipped) {
++                *skipped = true;
++            }
++            if (covered) {
++                *covered = true;
++            }
++            SRV_TRC(" - prompt is covered by saved prompt '%s' (%zu >= %zu tokens), skipping\n",
++                    it->name.c_str(), n_cur, tokens.size());
++            touch(it);
++            return true;
++        }
++    }
++
++    if (force) {
++        return false;
++    }
++
++    size_t best_prefix = 0;
++    for (const auto & entry : entries) {
++        const size_t n_cur = entry.tokens.size();
++        if (n_cur == 0 || n_cur > tokens.size()) {
++            continue;
++        }
++        if (tokens.get_common_prefix(entry.tokens) == n_cur) {
++            best_prefix = std::max(best_prefix, n_cur);
++        }
++    }
++    const size_t step = save_step(tokens.size());
++    if (tokens.size() - best_prefix < step) {
++        stats.n_skips_step++;
++        if (skipped) {
++            *skipped = true;
++        }
++        SRV_TRC(" - prompt on disk is recent enough, '%s' (saved %zu, new %zu tokens, step %zu), skipping\n",
++                dir.string().c_str(), best_prefix, tokens.size(), step);
++        return true;
++    }
++
++    return false;
++}
++
++bool server_prompt_cache_disk::save(const server_prompt_cache_state & state, bool force, bool * skipped, bool * covered) {
++    if (skipped) {
++        *skipped = false;
++    }
++    if (covered) {
++        *covered = false;
++    }
+     const auto & tokens = state.prompt.tokens;
+ 
+     if (tokens.empty() || state.data.main.empty()) {
+@@ -380,9 +451,20 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+         return false;
+     }
+ 
+-    const auto checkpoints = select_checkpoints(state.prompt);
+     const std::string name = make_name(compat, tokens.get_hash());
+ 
++    common_file_lock lock(lock_path);
++    if (!lock.acquire()) {
++        return false;
++    }
++    refresh();
++
++    if (skip_save(tokens, name, force, skipped, covered)) {
++        return true;
++    }
++
++    const auto checkpoints = select_checkpoints(state.prompt);
++
+     std::vector<char> tokens_data;
+     try {
+         tokens_data = tokens.serialize();
+@@ -411,20 +493,6 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+         return false;
+     }
+ 
+-    common_file_lock lock(lock_path);
+-    if (!lock.acquire()) {
+-        return false;
+-    }
+-    refresh();
+-
+-    for (auto it = entries.begin(); it != entries.end(); ++it) {
+-        if (it->name == name) {
+-            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
+-            touch(it);
+-            return true;
+-        }
+-    }
+-
+     const int64_t t_start = ggml_time_us();
+ 
+     const fs::path path     = dir / name;
+@@ -592,11 +660,22 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
+     return read(it, state);
+ }
+ 
++size_t server_prompt_cache_disk::save_step(size_t n_tokens) const {
++    if (save_step_tokens > 0) {
++        return (size_t) save_step_tokens;
++    }
++    // keep write amplification bounded for long contexts, without losing more than a few minutes of prompt processing
++    return std::max(CACHE_DISK_SAVE_MIN_STEP_TOKENS, std::min(CACHE_DISK_SAVE_MAX_AUTO_STEP_TOKENS, n_tokens / 8));
++}
++
+ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
+-                                                 bool force, bool * skipped) {
++                                                 bool force, bool * skipped, bool * covered) {
+     if (skipped) {
+         *skipped = false;
+     }
++    if (covered) {
++        *covered = false;
++    }
+     const auto & tokens = prompt.tokens;
+     if (!ctx_tgt || tokens.empty()) {
+         return false;
+@@ -618,33 +697,8 @@ bool server_prompt_cache_disk::save_from_context(const server_prompt & prompt, l
+     }
+     refresh();
+ 
+-    for (auto it = entries.begin(); it != entries.end(); ++it) {
+-        if (it->name == name) {
+-            SRV_INF(" - prompt is already on disk, '%s' (%.3f MiB)\n", (dir / name).string().c_str(), it->size / (1024.0 * 1024.0));
+-            touch(it);
+-            return true;
+-        }
+-    }
+-
+-    if (!force) {
+-        size_t best_prefix = 0;
+-        for (const auto & entry : entries) {
+-            const size_t n_cur = entry.tokens.size();
+-            if (n_cur == 0 || n_cur > tokens.size()) {
+-                continue;
+-            }
+-            if (tokens.get_common_prefix(entry.tokens) == n_cur) {
+-                best_prefix = std::max(best_prefix, n_cur);
+-            }
+-        }
+-        if (best_prefix > 0 && tokens.size() - best_prefix < CACHE_DISK_SAVE_MIN_STEP_TOKENS) {
+-            if (skipped) {
+-                *skipped = true;
+-            }
+-            SRV_INF(" - prompt on disk is recent enough, '%s' (saved %zu, new %zu tokens, step %zu), skipping\n",
+-                    dir.string().c_str(), best_prefix, tokens.size(), CACHE_DISK_SAVE_MIN_STEP_TOKENS);
+-            return true;
+-        }
++    if (skip_save(tokens, name, force, skipped, covered)) {
++        return true;
+     }
+ 
+     const auto checkpoints = select_checkpoints(prompt);
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index af8d2ab64..a31a5aa5a 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -122,17 +122,24 @@ struct server_prompt_cache_disk {
+     // shorter prompts are not saved, and a file is not read to gain fewer tokens than this
+     int32_t min_tokens = 0;
+ 
++    // minimum token growth before the full state is written again, 0 = adaptive
++    int32_t save_step_tokens = 0;
++
++    // the token growth needed for the next full save of a prompt state
++    size_t save_step(size_t n_tokens) const;
++
+     // the lora config at startup, the disk only holds the states made with it
+     std::vector<common_adapter_lora_info> lora;
+ 
+     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
+-    bool save(const server_prompt_cache_state & state);
++    // unless force is set, skip the write when the prompt is already covered or did not grow by save_step
++    bool save(const server_prompt_cache_state & state, bool force = false, bool * skipped = nullptr, bool * covered = nullptr);
+ 
+     // streams the live context state directly to disk without a full host buffer
+     // unless force is set, skip the write when an existing saved prefix is close enough
+     // skipped is set when the save was deferred for that reason
+     bool save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
+-                           bool force = false, bool * skipped = nullptr);
++                           bool force = false, bool * skipped = nullptr, bool * covered = nullptr);
+ 
+     // restores a matching saved prompt directly into the live context from disk
+     // found is set when a better match than n_prefix_min/f_keep_min was found
+@@ -152,6 +159,10 @@ struct server_prompt_cache_disk {
+ private:
+     using entry_list = std::list<server_prompt_cache_disk_entry>;
+ 
++    // checks if a save can be skipped: same name, covered by a longer prompt, or growth below save_step
++    // the lock must be held and the entries refreshed
++    bool skip_save(const server_tokens & tokens, const std::string & name, bool force, bool * skipped, bool * covered);
++
+     // reads the directory again, the lock must be held
+     void refresh();
+ 
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index eb668d84f..cc622a577 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -1801,7 +1801,9 @@ std::string server_task_result_metrics::to_metrics() {
+                << "# TYPE llamacpp:prompt_cache_disk_skips_total counter\n"
+                << "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} "       << cache_disk.n_skips_lora       << "\n"
+                << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} " << cache_disk.n_skips_min_tokens << "\n"
+-               << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n";
++               << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n"
++               << "llamacpp:prompt_cache_disk_skips_total{reason=\"step\"} "       << cache_disk.n_skips_step       << "\n"
++               << "llamacpp:prompt_cache_disk_skips_total{reason=\"covered\"} "    << cache_disk.n_skips_covered    << "\n";
+ 
+     // labeled counter: one time series per draft position
+     if (!metrics.n_accepted_per_pos.empty()) {
+-- 
+2.56.1
+

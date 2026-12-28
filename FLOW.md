@@ -1588,6 +1588,56 @@ Key upstream issues/PRs to revisit:
   generation; after prefill `/proc` maps were `.104` 1,675 total / 921 dri and `.105` 1,405 /
   847 dri (versus 18,881 / 17,430 after the previous 70k session). Server and worker healthy.
 
+### 2026-12-28 — smart disk prompt cache writes and lazy idle-slot eviction
+
+- Problem: production `.104` wrote ~12.5 GB in 97 min and `nvme smart-log` shows 20% wear.
+  The 5-minute autosave force rewrote full 0.5-1.5 GB states after nearly every turn, and
+  unified KV cleared idle slots on each new task even when the state was only a few tokens
+  behind the saved disk entry.
+- Changes in commit `e17b42edb` / patch 0028 (source synced and built on `.104`/`.105`):
+  - new `--cache-disk-save-step N` (`LLAMA_ARG_CACHE_DISK_SAVE_STEP`, default 0 = adaptive):
+    full state writes need `clamp(tokens/8, 8192, 32768)` new tokens since the best saved prefix
+    (or the fixed N when set). A longer saved prompt that starts with the current prompt makes
+    the write unnecessary (`covered` skip).
+  - `--cache-disk-autosave`: removed the 5-minute deferred force save; autosave now obeys the
+    save step. `--shutdown-drain`/destroy still forces one final flush.
+  - lazy idle slots: `cache_idle_slots()` clears a unified-KV idle slot only when its state is
+    saved to RAM/disk/covered; unsaved idle cells stay live until decode pressure or prompt
+    restore needs them. `try_clear_idle_slots()` picks the LRU idle slot and saves it first;
+    `update_prompt_cache()` can evict unshared idle slots one by one for a restore even with
+    `--no-cache-idle-slots`.
+  - metrics: `prompt_cache_disk_skips_total{reason="step"|"covered"}`.
+- Verification: local `test-server-component` 87 tests / 530 assertions / 0 failures (new
+  `save_step` assertions), local `llama-server` built; source synced to `.104`/`.105`, both built
+  (`llama-server` + `ggml-rpc-server`), `.104` `test-server-component` 87/530 pass. Running
+  production server on `.104` was left untouched (old PID still serving); live A/B with the new
+  flags and restart still to be run. Exported as patch 0028.
+
+### 2026-12-28 — live cache tests on `.104`, shutdown save gating fix
+
+- Restarted `.104` with the new build and updated `/home/nik/tmp/start_llama_104.sh`
+  (`Q5_K_XL`, `-c 400000`, `-ts 550,450`, `-cram 512`, `--no-cache-idle-slots`,
+  `--cache-disk-autosave`, no `--cache-ckpt-disk`). Old process had written ~20 GB total.
+- Tests against `http://127.0.0.1:8080`, `Muse-Glimmer-1.5-30B-UD-Q5_K_XL` + dflash:
+  - 9000-token prompt: PP 140 t/s (64 s), slot picked by LRU; autosave wrote one 435 MB
+    file (415 MiB: target 139, draft 40, 2 checkpoints 236) in 2.2 s, 190 MiB/s.
+  - same prompt + 4 tokens: slot hit by LCP, `cache_n=9000`, 4 tokens in 173 ms;
+    `write_bytes` and disk sectors did not change (step skip).
+  - unrelated 2000-token prompt on slot 0: 119-143 t/s, slot 0 stayed live, no disk file
+    (2k < 8192 step), only 8 KB process writes; then 9004-token prompt on slot 1 reused
+    `cache_n=9004`, 1 token in 0.8 s, no writes. `--no-cache-idle-slots` kept both slots.
+  - restart restore: 9005-token state loaded from disk in 807 ms (297 MiB, 368 MiB/s),
+    1 token eval; `write_bytes` +4 KB, disk write sectors unchanged.
+- Found shutdown bypass: `flush_prompt_cache()` saved slots to the 512 MiB RAM cache and
+  `server_prompt_cache::flush_to_disk()` called `disk.save()` unconditionally, so a 5-token
+  growth rewrote ~300 MB on graceful stop; `pop_oldest()` had the same un-gated path.
+- Fix: shared `server_prompt_cache_disk::skip_save()` used by both `save()` and
+  `save_from_context()` (same name, longer-prefix coverage, save_step unless force);
+  shutdown flush no longer forces step bypass. Exact existing file marks skipped+covered.
+  Tests updated (87 tests / 548 assertions) with step/covered/force save assertions.
+- Re-test with fixed binary: graceful shutdown after 9006-token prompt wrote only 56 KB
+  (no state file rewrite), vs ~316 MB before the fix.
+
 ### Earlier history (compressed)
 
 - Fixed RPC tensor-split UAF and internal top-k serialization (patch 0001); layer split + RPC
