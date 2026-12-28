@@ -556,6 +556,8 @@ struct server_prompt_cache_disk_stats {
     uint64_t n_skips_lora       = 0;
     uint64_t n_skips_min_tokens = 0;
     uint64_t n_skips_quota      = 0;
+    uint64_t n_skips_step       = 0;
+    uint64_t n_skips_covered    = 0;
     uint64_t size_saved   = 0; // in bytes
     uint64_t size_loaded  = 0; // in bytes
     uint64_t t_save       = 0; // in microseconds

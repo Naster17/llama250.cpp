@@ -125,17 +125,24 @@ struct server_prompt_cache_disk {
     // shorter prompts are not saved, and a file is not read to gain fewer tokens than this
     int32_t min_tokens = 0;
 
+    // minimum token growth before the full state is written again, 0 = adaptive
+    int32_t save_step_tokens = 0;
+
+    // the token growth needed for the next full save of a prompt state
+    size_t save_step(size_t n_tokens) const;
+
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
 
     // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
-    bool save(const server_prompt_cache_state & state);
+    // unless force is set, skip the write when the prompt is already covered or did not grow by save_step
+    bool save(const server_prompt_cache_state & state, bool force = false, bool * skipped = nullptr, bool * covered = nullptr);
 
     // streams the live context state directly to disk without a full host buffer
     // unless force is set, skip the write when an existing saved prefix is close enough
     // skipped is set when the save was deferred for that reason
     bool save_from_context(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_seq,
-                           bool force = false, bool * skipped = nullptr);
+                           bool force = false, bool * skipped = nullptr, bool * covered = nullptr);
 
     // restores a matching saved prompt directly into the live context from disk
     // found is set when a better match than n_prefix_min/f_keep_min was found
@@ -154,6 +161,10 @@ struct server_prompt_cache_disk {
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
+
+    // checks if a save can be skipped: same name, covered by a longer prompt, or growth below save_step
+    // the lock must be held and the entries refreshed
+    bool skip_save(const server_tokens & tokens, const std::string & name, bool force, bool * skipped, bool * covered);
 
     // reads the directory again, the lock must be held
     void refresh();

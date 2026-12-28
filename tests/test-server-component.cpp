@@ -264,6 +264,12 @@ static void test_server_prompt_cache_disk(testing & t) {
     {
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
         t.assert_equal("empty dir", (size_t) 0, disk.get_entries().size());
+        t.assert_equal("auto save step small", (size_t) 8192, disk.save_step(1000));
+        t.assert_equal("auto save step mid", (size_t) 16384, disk.save_step(131072));
+        t.assert_equal("auto save step cap", (size_t) 32768, disk.save_step(1000000));
+        disk.save_step_tokens = 12345;
+        t.assert_equal("fixed save step", (size_t) 12345, disk.save_step(1000000));
+        disk.save_step_tokens = 1;
         t.assert_true("save", disk.save(state));
         t.assert_true("save again", disk.save(state));
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
@@ -273,6 +279,7 @@ static void test_server_prompt_cache_disk(testing & t) {
     {
         // the files are found again after a restart
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.save_step_tokens = 1;
         t.assert_equal("scan", (size_t) 1, disk.get_entries().size());
 
         const auto & entry = disk.get_entries().front();
@@ -320,6 +327,7 @@ static void test_server_prompt_cache_disk(testing & t) {
 
         // another model sees the files but cannot use them
         server_prompt_cache_disk disk(dir.string(), "fedcba9876543210", 0, false);
+        disk.save_step_tokens = 1;
         t.assert_equal("other compat, files", (size_t) 2, disk.get_entries().size());
         t.assert_equal("other compat, n_tokens", (size_t) 0, disk.get_entries().front().tokens.size());
         t.assert_true("other compat, size", disk.size() > 2000);
@@ -329,6 +337,7 @@ static void test_server_prompt_cache_disk(testing & t) {
     {
         // room for two files of this size
         server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        disk.save_step_tokens = 1;
         const std::string oldest = disk.get_entries().front().name;
 
         t.assert_true("save over the limit", disk.save(make_cache_state(n_tok, 4, 1000)));
@@ -341,6 +350,7 @@ static void test_server_prompt_cache_disk(testing & t) {
     {
         // a broken file is removed
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.save_step_tokens = 1;
         const auto & entry = disk.get_entries().front();
         const fs::path path = dir / entry.name;
         fs::resize_file(path, fs::file_size(path) - 1);
@@ -354,6 +364,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         const fs::path path_last = dir / disk.get_entries().front().name;
         fs::resize_file(path_last, fs::file_size(path_last) - 1);
         server_prompt_cache_disk disk_new(dir.string(), compat, 0, false);
+        disk_new.save_step_tokens = 1;
         t.assert_equal("broken file removed by the scan", (size_t) 0, disk_new.get_entries().size());
     }
 
@@ -361,6 +372,7 @@ static void test_server_prompt_cache_disk(testing & t) {
 
     {
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.save_step_tokens = 1;
         t.assert_true("save before corrupting header", disk.save(state));
         const fs::path path = dir / disk.get_entries().front().name;
 #ifndef _WIN32
@@ -368,6 +380,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::permissions(path, fs::perms::none);
         if (!std::ifstream(path)) {
             server_prompt_cache_disk unreadable(dir.string(), compat, 0, false);
+            unreadable.save_step_tokens = 1;
             t.assert_equal("unreadable file counts towards quota", disk.size(), unreadable.size());
             server_prompt_cache_state loaded;
             t.assert_true("unreadable file not loaded", !disk.load(tokens, 0, 100000, loaded));
@@ -383,6 +396,7 @@ static void test_server_prompt_cache_disk(testing & t) {
             file.write((const char *) sizes, sizeof(sizes));
         }
         server_prompt_cache_disk scanned(dir.string(), compat, 0, false);
+        scanned.save_step_tokens = 1;
         t.assert_true("wrapped header sizes rejected during scan", scanned.get_entries().empty());
 
         t.assert_true("save before corrupting checkpoint", scanned.save(state));
@@ -419,6 +433,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         }
 
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.save_step_tokens = 1;
         t.assert_true("thin, save", disk.save(st));
 
         server_prompt_cache_state loaded;
@@ -449,6 +464,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::remove_all(dir);
         fs::create_directories(dir);
         server_prompt_cache_disk disk(dir.string(), compat, 4000, false);
+        disk.save_step_tokens = 1;
         auto longer = make_cache_state(n_tok, 1, 2000);
         longer.prompt.tokens.push_back(3);
         t.assert_true("save replacement", disk.save(longer));
@@ -470,6 +486,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::remove_all(dir);
         fs::create_directories(dir);
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.save_step_tokens = 1;
         t.assert_true("save before lock failure", disk.save(state));
         const auto tmp = dir / (disk.get_entries().front().name + ".tmp");
         std::ofstream(tmp) << "partial";
@@ -478,6 +495,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::create_directory(lock);
 
         server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
+        restarted.save_step_tokens = 1;
         t.assert_true("no unlocked scan", restarted.get_entries().empty());
         server_prompt_cache_state loaded;
         t.assert_true("no unlocked load", !disk.load(tokens, 0, 100000, loaded));
@@ -494,8 +512,10 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::remove_all(dir);
         fs::create_directories(dir);
         server_prompt_cache_disk writer(dir.string(), compat, 0, false);
+        writer.save_step_tokens = 1;
         fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1));
         server_prompt_cache_disk reader(dir.string(), compat, 0, false);
+        reader.save_step_tokens = 1;
         server_prompt_cache_state loaded;
         t.assert_true("shared, initial miss", !reader.load(tokens, 0, 100000, loaded));
         t.assert_true("shared, write after miss", writer.save(state));
@@ -507,6 +527,7 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::remove_all(dir);
         fs::create_directories(dir);
         server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        disk.save_step_tokens = 1;
         const auto request = make_cache_state(101, 3, 1000);
         auto longer = make_cache_state(101, 1, 1000);
         while (longer.prompt.tokens.size() < 200) {
@@ -533,7 +554,9 @@ static void test_server_prompt_cache_disk(testing & t) {
         fs::create_directories(dir);
 
         server_prompt_cache_disk disk_a(dir.string(), compat, 0, false);
+        disk_a.save_step_tokens = 1;
         server_prompt_cache_disk disk_b(dir.string(), "fedcba9876543210", 4000, false);
+        disk_b.save_step_tokens = 1;
 
         t.assert_true("shared, save a", disk_a.save(make_cache_state(n_tok, 1, 1000)));
         t.assert_true("shared, save a again", disk_a.save(make_cache_state(n_tok, 2, 1000)));
@@ -559,6 +582,45 @@ static void test_server_prompt_cache_disk(testing & t) {
         std::ofstream(path_tmp) << "partial";
         t.assert_true("shared, save a after tmp", disk_a.save(make_cache_state(n_tok, 4, 1000)));
         t.assert_true("shared, tmp file removed", !fs::exists(path_tmp));
+    }
+
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+
+        auto first = make_cache_state(9000, 1, 1000);
+        bool skipped = false;
+        bool covered = false;
+        t.assert_true("step, first save", disk.save(first, false, &skipped, &covered));
+        t.assert_true("step, first save written", !skipped && !covered);
+        t.assert_equal("step, first file", (size_t) 1, disk.get_entries().size());
+
+        auto grown = make_cache_state(9000, 1, 1000);
+        grown.prompt.tokens.push_back(7);
+        t.assert_true("step, small growth skipped", disk.save(grown, false, &skipped, &covered));
+        t.assert_true("step, small growth flags", skipped && !covered);
+        t.assert_equal("step, small growth count", (uint64_t) 1, disk.get_stats().n_skips_step);
+        t.assert_equal("step, small growth no file", (size_t) 1, disk.get_entries().size());
+
+        auto longer = make_cache_state(9000, 1, 1000);
+        for (int i = 0; i < 8192; i++) {
+            longer.prompt.tokens.push_back(1000 + i);
+        }
+        t.assert_true("step, big growth saved", disk.save(longer, false, &skipped, &covered));
+        t.assert_true("step, big growth flags", !skipped && !covered);
+        t.assert_equal("step, prefix removed", (size_t) 1, disk.get_entries().size());
+        t.assert_equal("step, longer file", (size_t) 17192, disk.get_entries().back().tokens.size());
+
+        auto prefix = make_cache_state(9000, 1, 1000);
+        t.assert_true("covered, prefix skipped", disk.save(prefix, false, &skipped, &covered));
+        t.assert_true("covered, flags", skipped && covered);
+        t.assert_equal("covered, count", (uint64_t) 1, disk.get_stats().n_skips_covered);
+        t.assert_equal("covered, no new file", (size_t) 1, disk.get_entries().size());
+
+        t.assert_true("force, small growth saved", disk.save(grown, true, &skipped, &covered));
+        t.assert_true("force, flags", !skipped && !covered);
+        t.assert_equal("force, second file", (size_t) 2, disk.get_entries().size());
     }
 
     fs::remove_all(dir);

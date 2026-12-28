@@ -704,6 +704,7 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    int32_t cache_disk_save_step = 0;            // minimum token growth between full disk saves, 0 = adaptive
     bool    cache_disk_autosave = false;     // save idle slot states to the disk cache without waiting for shutdown
     int32_t cache_io_rate_mib = 0;           // throttled disk cache/checkpoint write rate in MiB/s, 0 = unlimited
     int32_t shutdown_drain_sec = 0;          // seconds to finish in-flight requests on shutdown, 0 = immediate
